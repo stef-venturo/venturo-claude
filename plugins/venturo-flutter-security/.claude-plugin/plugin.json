@@ -1,0 +1,7 @@
+{
+  "name": "venturo-flutter-security",
+  "version": "0.1.0",
+  "author": { "name": "Venturo" },
+  "license": "MIT",
+  "description": "Static dan dynamic scan Flutter Android/iOS dengan engine lokal dan ringkasan terfilter."
+}

@@ -1,0 +1,27 @@
+id: flutter-firebase-rtdb-public-check
+
+info:
+  name: Firebase Realtime Database Public Read Check (Staging Only)
+  author: inhouse-sec
+  severity: high
+  description: Mengecek apakah Firebase Realtime Database yang ditemukan dari APK mengizinkan baca publik (/.json) tanpa autentikasi. Gunakan HANYA pada target berizin.
+  tags: flutter,firebase,masvs-auth
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.json"
+
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        words:
+          - "{"
+        part: body
+      - type: word
+        words:
+          - "Permission denied"
+        negative: true

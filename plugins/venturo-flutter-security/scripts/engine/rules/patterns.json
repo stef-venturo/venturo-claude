@@ -1,0 +1,115 @@
+{
+  "ignore_url_prefixes": [
+    "http://schemas.android.com",
+    "https://schemas.android.com",
+    "http://www.w3.org",
+    "https://www.w3.org",
+    "http://ns.apple.com",
+    "http://www.apple.com/DTDs",
+    "https://developer.apple.com",
+    "http://www.apache.org/licenses",
+    "https://www.apache.org/licenses",
+    "http://www.apache.org/dev/",
+    "http://purl.org/",
+    "http://ns.adobe.com/",
+    "http://developer.apple.com/namespaces/",
+    "http://www.opengis.net/",
+    "http://earth.google.com/kml/",
+    "http://iptc.org/std/",
+    "http://docs.oasis-open.org/",
+    "http://www.oasis-open.org/",
+    "http://schemas.microsoft.com/",
+    "http://www.iana.org/",
+    "http://tools.ietf.org/",
+    "http://en.wikipedia.org/",
+    "http://www.ecma-international.org/",
+    "http://summernote.org",
+    "https://flutter.dev",
+    "https://api.flutter.dev",
+    "https://docs.flutter.dev",
+    "https://dart.dev",
+    "https://pub.dev",
+    "https://github.com/flutter/",
+    "https://github.com/getsentry/",
+    "https://developer.mozilla.org",
+    "https://socket.io/docs/",
+    "https://fonts.gstatic.com"
+  ],
+  "secret_patterns": [
+    {
+      "id": "SEC-PRIVATE-KEY",
+      "title": "Private Key Block Tertanam",
+      "severity": "HIGH",
+      "masvs": "MASVS-CRYPTO",
+      "regex": "(-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)",
+      "description": "Header private key ditemukan di dalam aset atau biner aplikasi.",
+      "recommendation": "Hapus seluruh private key dari client bundle dan lakukan rotasi kunci."
+    },
+    {
+      "id": "SEC-AWS-KEY",
+      "title": "AWS Access Key ID Terdeteksi",
+      "severity": "HIGH",
+      "masvs": "MASVS-STORAGE",
+      "regex": "(AKIA[0-9A-Z]{16})",
+      "description": "AWS Access Key ID ditemukan secara plaintext.",
+      "recommendation": "Cabut key tersebut di AWS IAM dan gunakan temporary credentials / backend proxy."
+    },
+    {
+      "id": "SEC-FIREBASE-APIKEY",
+      "title": "Google / Firebase API Key Tertanam (Perlu Cek Restriction)",
+      "severity": "INFO",
+      "masvs": "MASVS-PLATFORM",
+      "regex": "(AIza[0-9A-Za-z_-]{35})",
+      "description": "Google/Firebase API key terdeteksi. Key ini wajar ada di app Firebase namun wajib dibatasi.",
+      "recommendation": "Pastikan Application Restrictions (package + SHA-1 / Bundle ID) dan API Restrictions aktif di Google Cloud Console."
+    },
+    {
+      "id": "SEC-SENTRY-DSN",
+      "title": "Sentry DSN Tertanam",
+      "severity": "INFO",
+      "masvs": "MASVS-STORAGE",
+      "regex": "(https://[a-f0-9]{16,}@[a-z0-9.-]+/[0-9]+)",
+      "description": "Konfigurasi pelaporan crash Sentry ditemukan. Pastikan crash log tidak mengirim PII atau token.",
+      "recommendation": "Aktifkan scrubbing PII/header otorisasi sebelum mengirim event ke Sentry dan cantumkan pada kebijakan privasi."
+    },
+    {
+      "id": "SEC-GENERIC-SECRET",
+      "title": "Kandidat Hardcoded Secret / Token / Password",
+      "severity": "MEDIUM",
+      "masvs": "MASVS-STORAGE",
+      "regex": "(?:secret|api_key|apikey|client_secret|jwt_secret|encryption_key|private_key)[ \\t]*[:=][ \\t]*[\"']?([A-Za-z0-9_/+=-]{16,})[\"']?",
+      "description": "Variabel bernama sensitif memiliki nilai string panjang yang berpotensi hardcoded.",
+      "recommendation": "Verifikasi apakah nilai tersebut sensitif; pindahkan secret ke sisi server."
+    }
+  ],
+  "insecure_patterns": [
+    {
+      "id": "CRYPTO-WEAK-AES-CBC",
+      "title": "Potensi Penggunaan Enkripsi AES-CBC / PKCS5 / PKCS7",
+      "severity": "MEDIUM",
+      "masvs": "MASVS-CRYPTO",
+      "regex": "AES/CBC/PKCS[57]Padding|AESMode\\.cbc|PKCS7Padding",
+      "description": "Mode AES-CBC tanpa autentikasi rentan serangan padding oracle bila dipakai pada data sensitif.",
+      "recommendation": "Gunakan authenticated encryption seperti AES-GCM atau ChaCha20-Poly1305."
+    },
+    {
+      "id": "NET-CLEARTEXT-URL",
+      "title": "URL HTTP Non-TLS (Cleartext) Terdeteksi",
+      "severity": "MEDIUM",
+      "masvs": "MASVS-NETWORK",
+      "regex": "http://(?!schemas\\.android\\.com|www\\.w3\\.org|localhost|127\\.0\\.0\\.1|10\\.0\\.2\\.2)[A-Za-z0-9.-]+\\.[A-Za-z]{2,}[^\\s\"'<>]*",
+      "description": "Ditemukan URL berbasis HTTP tanpa TLS yang berisiko disadap atau dimodifikasi (MitM).",
+      "recommendation": "Migrasikan seluruh endpoint API/aset ke HTTPS."
+    }
+  ],
+  "flutter_signal_patterns": [
+    "MethodChannel",
+    "EventChannel",
+    "FlutterSecureStorage",
+    "SharedPreferences",
+    "ssl_verify_result",
+    "package:flutter_jailbreak_detection",
+    "package:freerasp",
+    "Talsec"
+  ]
+}

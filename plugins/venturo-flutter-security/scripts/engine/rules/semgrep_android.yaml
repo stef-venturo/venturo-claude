@@ -1,0 +1,39 @@
+rules:
+  - id: android-aes-cbc-padding
+    pattern-either:
+      - pattern: Cipher.getInstance("AES/CBC/PKCS5Padding")
+      - pattern: Cipher.getInstance("AES/CBC/PKCS7Padding")
+    message: "Mode AES-CBC tanpa autentikasi terdeteksi; pertimbangkan AES/GCM/NoPadding."
+    severity: WARNING
+    languages: [java, kotlin]
+    metadata:
+      title: "Enkripsi Lemah AES-CBC + PKCS5/PKCS7"
+      masvs: "MASVS-CRYPTO"
+      recommendation: "Ganti ke AES-GCM atau Google Tink AEAD."
+
+  - id: android-permissive-hostname-verifier
+    pattern-either:
+      - pattern: |
+          new HostnameVerifier() {
+            public boolean verify(...) {
+              return true;
+            }
+          }
+      - pattern: AllowAllHostnameVerifier
+    message: "HostnameVerifier permisif berpotensi mem-bypass verifikasi sertifikat TLS."
+    severity: ERROR
+    languages: [java, kotlin]
+    metadata:
+      title: "HostnameVerifier Permisif (Bypass Verifikasi SSL)"
+      masvs: "MASVS-NETWORK"
+      recommendation: "Gunakan verifikasi hostname TLS standar OS atau pinning yang valid."
+
+  - id: android-webview-js-enabled
+    pattern: $WEBVIEW.getSettings().setJavaScriptEnabled(true)
+    message: "JavaScript aktif di WebView; pastikan URL tepercaya dan tidak ada addJavascriptInterface berisiko."
+    severity: INFO
+    languages: [java, kotlin]
+    metadata:
+      title: "WebView Mengaktifkan JavaScript"
+      masvs: "MASVS-PLATFORM"
+      recommendation: "Batasi domain yang dimuat WebView dan hindari exposing bridge sensitif."

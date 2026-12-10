@@ -6,10 +6,16 @@
   },
   "metadata": {
     "description": "Claude Code plugin marketplace by Venturo - Professional development tools and automation utilities",
-    "version": "1.0.17",
+    "version": "1.0.18",
     "pluginRoot": "./plugins"
   },
   "plugins": [
+    {
+      "name": "venturo-flutter-security",
+      "source": "./plugins/venturo-flutter-security",
+      "description": "Static dan dynamic scan Flutter Android/iOS dengan engine lokal dan ringkasan terfilter.",
+      "version": "0.1.0"
+    },
     {
       "name": "venturo-arsenal",
       "source": "./plugins/venturo-arsenal",
