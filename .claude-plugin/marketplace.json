@@ -259,6 +259,35 @@
         "vibe-coding",
         "coaching"
       ]
+    },
+    {
+      "name": "venturo-flutterscan",
+      "source": "./plugins/venturo-flutterscan",
+      "description": "Scan keamanan APK Flutter yang deterministik (tanpa AI) - temuan OWASP MASVS/MSTG + skor dari manifest, config jaringan, secret, dan kode Dart (Blutter opsional, degrade otomatis bila tidak ada), plus scan kebocoran secret di source dan riwayat git (gitleaks --redact) tanpa pernah membaca nilai secret. Skill flutterscan membaca hasil JSON lalu mengarahkan ke perbaikan di source; temuan backend jadi draft tiket. Opsional, tidak dipasang arsenal-setup.sh.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Venturo",
+        "email": "dev@venturo.id"
+      },
+      "homepage": "https://github.com/venturo-id/venturo-claude/tree/production/plugins/venturo-flutterscan",
+      "repository": "https://github.com/venturo-id/venturo-claude",
+      "license": "MIT",
+      "keywords": [
+        "security",
+        "flutter",
+        "android",
+        "apk",
+        "masvs",
+        "secret-scan",
+        "gitleaks"
+      ],
+      "category": "security",
+      "tags": [
+        "security",
+        "flutter",
+        "mobile",
+        "secret-scan"
+      ]
     }
   ]
 }

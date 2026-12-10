@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""flutterscan: classifier statis non-AI untuk APK Flutter.
+
+APK (+ opsional output Blutter, + opsional gitleaks) -> laporan (dict/JSON).
+Deterministik, tanpa AI: fakta (facts.py) -> aturan (rules.py) -> temuan + skor (findings.py).
+File ini merakit laporan + selfcheck; dipanggil lewat cli.py.
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+
+from facts import (_loc_stream, apk_facts, detect_security_libs, mine_blutter, mine_strings,
+                   parse_components, run_gitleaks, scan_embedded_secrets)
+from findings import CONF_FACTOR, DANGEROUS, HIGH_FLOOR, HIGH_SOFT_CAP, SEV_PENALTY, Findings, compute_score
+from rules import NOT_OBF_TITLE, apply_rules
+
+# dipakai cli.py lewat `import flutterscan as fscan`
+__all__ = ["apk_facts", "mine_blutter", "mine_strings", "run_gitleaks", "Findings", "apply_rules",
+           "build", "compute_score"]
+
+# --- konteks aplikasi & checklist kontrol (bahan laporan; dibaca render.py) ---
+SENSITIVE_PERMS = {
+    "android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.CAMERA",
+    "android.permission.RECORD_AUDIO", "android.permission.READ_CONTACTS",
+    "android.permission.READ_SMS", "android.permission.RECEIVE_SMS",
+    "android.permission.READ_PHONE_STATE", "android.permission.READ_CALL_LOG",
+}
+AUTH_EP_RX = re.compile(r"/(?:login|auth|oauth|token|signin|session|register|password|account)", re.I)
+
+
+def _sensitivity(facts: dict, re_facts: dict) -> dict:
+    """Tebak seberapa 'penting' data yang dipegang app dari sinyal statis — ini yang
+    menentukan apakah kontrol seperti pinning WAJIB ada atau sekadar nice-to-have.
+    Konservatif: bobot 2 = sinyal kredensial/auth kuat, 1 = PII/backend. Ragu → naik."""
+    sig, perms = [], set(facts.get("permissions") or [])
+    endpoints = re_facts.get("endpoints") or []
+    if re_facts.get("sensitive_pref_keys"):
+        sig.append((2, "menyimpan key bernama token/password/secret"))
+    if re_facts.get("secure_storage"):
+        sig.append((2, "memakai secure storage (indikasi simpan kredensial)"))
+    if any(AUTH_EP_RX.search(e) for e in endpoints):
+        sig.append((2, "punya endpoint login/auth/token"))
+    sp = sorted(perms & SENSITIVE_PERMS)
+    if sp:
+        sig.append((1, "minta izin sensitif: " + ", ".join(DANGEROUS.get(p, p) for p in sp[:3])))
+    if re_facts.get("sentry_setuser"):
+        sig.append((1, "mengirim identitas pengguna ke layanan crash (PII)"))
+    if re_facts.get("loc_stream") or re_facts.get("loc_oneshot"):
+        sig.append((1, "mengakses/melacak lokasi"))
+    if (re_facts.get("hosts") and endpoints) or facts.get("firebase_url") or re_facts.get("fb_buckets"):
+        sig.append((1, "berkomunikasi dengan backend/Firebase"))
+    strong = sum(1 for w, _ in sig if w == 2)
+    weak = sum(1 for w, _ in sig if w == 1)
+    level = "high" if (strong >= 1 or weak >= 3) else "medium" if weak >= 1 else "low"
+    return {"level": level, "signals": [s for _, s in sig]}
+
+
+def _controls(facts: dict, re_facts: dict, sens: str) -> list[dict]:
+    """Checklist kontrol: ADA / TIDAK ADA / belum dicek — supaya absennya kontrol
+    KELIHATAN (bukan hilang karena tak jadi temuan). `relevant` naik untuk app
+    sensitif; render menandai WARNING bila kontrol relevan tapi absen."""
+    has_re = bool(re_facts)
+    nsc = facts.get("nsc") or {}
+
+    def ctl(cid, label, present, relevant, note="", unknown=False):
+        return {"id": cid, "label": label,
+                "state": "unknown" if unknown else ("present" if present else "absent"),
+                "relevant": relevant, "note": note}
+
+    pin_note = "" if (has_re or nsc.get("found")) else "pinning level-Dart hanya dicek dengan --full (Blutter)"
+    return [
+        ctl("pinning", "Certificate pinning (anti-MITM)",
+            bool(nsc.get("pinning") or re_facts.get("tls_pinning")), sens in ("high", "medium"), pin_note),
+        ctl("cleartext", "Blokir trafik HTTP polos (cleartext)", not facts.get("cleartext"), True),
+        ctl("backup", "Backup data app dimatikan", facts.get("allow_backup_attr") == "false",
+            sens in ("high", "medium"), "atribut absen → default AKTIF" if not facts.get("allow_backup_attr") else ""),
+        ctl("debuggable", "Build rilis non-debuggable", not facts.get("debuggable"), True),
+        ctl("signing", "Signing modern (v2/v3)", bool(facts.get("sig_v2") or facts.get("sig_v3")), True),
+        ctl("secure_storage", "Secure storage untuk data sensitif", re_facts.get("secure_storage"),
+            sens == "high", "" if has_re else "hanya dicek dengan --full (Blutter)", unknown=not has_re),
+        ctl("obfuscation", "Obfuscation kode Dart (anti-RE)", re_facts.get("obfuscated"),
+            sens == "high", "" if has_re else "hanya dicek dengan --full (Blutter)", unknown=not has_re),
+        ctl("rasp", "Proteksi runtime (RASP/anti-tamper)", re_facts.get("rasp"),
+            sens == "high",
+            "ADA → tahan terhadap root/instrumentasi; uji dinamis perlu menangani RASP dulu"
+            if re_facts.get("rasp") else ("hanya dicek dengan --full (Blutter)" if not has_re else ""),
+            unknown=not has_re and not re_facts.get("rasp")),
+    ]
+
+
+def build(apk_path, facts, re_facts, F) -> dict:
+    counts = {s: sum(1 for x in F.items if x["severity"] == s and not x.get("positive")) for s in SEV_PENALTY}
+    good_count = sum(1 for x in F.items if x.get("positive"))
+    in_scope = bool(facts.get("is_flutter"))   # P4: native di luar cakupan utk sekarang
+    score = compute_score(F.items, in_scope)
+    return {
+        "tool": "flutterscan", "schema": "0.1",
+        "target": {
+            "app_name": facts.get("package", "?"), "package": facts.get("package"),
+            "version_name": facts.get("version_name"), "flutter": facts.get("is_flutter"),
+            "dart_version": re_facts.get("dart_version"),
+            "min_sdk": facts.get("min_sdk"), "target_sdk": facts.get("target_sdk"),
+        },
+        "scan": {
+            "static_tools": ["androguard"] + (["gitleaks"] if any(x["source"] == "gitleaks" for x in F.items) else [])
+            + ([("libapp-strings" if re_facts.get("re_source") == "strings" else "blutter")]
+               if re_facts else []),
+            "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        },
+        "summary": {"score": score, "in_scope": in_scope, "counts": counts, "good": good_count,
+                    # top-level biar konsumen (termasuk agen AI) tau DI AWAL app ber-RASP
+                    # (tak perlu gali ke findings).
+                    "rasp": bool(re_facts.get("rasp")), "rasp_signals": re_facts.get("rasp_signals") or []},
+        "context": _sensitivity(facts, re_facts),
+        "controls": _controls(facts, re_facts, _sensitivity(facts, re_facts)["level"]),
+        # peta endpoint top-level → tampil jadi SECTION di laporan (bukan kebenam di detail 1 temuan)
+        "endpoints": {"paths": re_facts.get("endpoints", []), "hosts": re_facts.get("hosts", []),
+                      "source": re_facts.get("re_source")},
+        "findings": F.items,
+    }
+
+
+def _selfcheck() -> None:
+    # bug lama: Timer.periodic sendirian memicu "lokasi dipantau" di semua app
+    assert not _loc_stream("Timer.periodic WorkManager"), "Timer/WorkManager tanpa API lokasi bukan pelacakan"
+    # alarm palsu app nyata: ambil lokasi sekali + timer fitur lain ≠ pelacakan
+    assert not _loc_stream("Geolocator getCurrentPosition Timer.periodic"), "lokasi sekali + timer lain bukan pelacakan"
+    assert _loc_stream("getPositionStream"), "stream lokasi langsung terdeteksi"
+    Fs = Findings()
+    apply_rules({}, {"re_source": "strings", "loc_stream": True}, [], Fs)
+    assert all(x["source"] != "blutter" for x in Fs.items), "fallback string tak boleh berlabel blutter"
+    # app TIDAK di-obfuscate = low di dua mode (dulu: info, dan diam total kalau Blutter jalan)
+    for rf in ({"obfuscated": False, "obf_ratio": 0.1}, {"re_source": "strings", "readable_dart_pkgs": 600}):
+        Fo = Findings()
+        apply_rules({}, rf, [], Fo)
+        assert any(x["title"] == NOT_OBF_TITLE and x["severity"] == "low" for x in Fo.items), rf
+    F = Findings()
+    facts = {"package": "x", "min_sdk": 24, "target_sdk": 36, "is_flutter": True,
+             "permissions": ["android.permission.WRITE_EXTERNAL_STORAGE"],
+             "exported": ["com.x.Evil", "androidx.profileinstaller.ProfileInstallReceiver", "com.x.Guarded"],
+             "exported_xml": {},
+             "exported_guard": {
+                 "com.x.Evil": {"permission": None, "implicit": True, "tag": "activity"},
+                 "androidx.profileinstaller.ProfileInstallReceiver": {"permission": None, "implicit": False, "tag": "receiver"},
+                 "com.x.Guarded": {"permission": "p.PERM", "implicit": False, "tag": "activity"}},
+             "providers": [{"name": "com.x.Prov", "grant": True, "permission": None}],
+             "cleartext": True, "cleartext_attr": "true", "allow_backup_attr": "true",
+             "sig_v1": True, "sig_v2": False, "sig_v3": False,
+             "res_keys": ["firebase_database_url", "google_api_key"],
+             "nsc": {"found": True, "trust_user_ca": True, "cleartext_permitted": False, "pinning": False, "raw": "<x src=\"user\"/>"},
+             "deeplinks": [{"scheme": "myapp", "host": "pay", "autoverify": False},
+                           {"scheme": "https", "host": "example.com", "autoverify": False}]}
+    re_facts = {"aes_cbc": True, "aes_gcm": False, "hmac": False, "endpoints": ["/login"], "hosts": ["api.x.id"],
+                "sentry_setuser": True, "sentry_disabled": True, "raw_sentry": ["Sentry disabled: SENTRY_DSN"],
+                "obfuscated": True, "obf_ratio": 0.99, "obf_samples": ["// lib: , url: AAh"],
+                "tls_pinning": True, "secure_storage": True, "webview": True, "webview_js": True,
+                "rasp": True, "rasp_signals": ["freerasp", "talsec"], "raw_rasp": ["freeRASP init"]}
+    apply_rules(facts, re_facts, [{"RuleID": "generic-api-key", "File": "/a/b.xml"},
+                                  {"RuleID": "generic-api-key", "File": "assets/io.sentry/verification.properties"}], F)
+    cats = {x["category"] for x in F.items}
+    # P1: FP gitleaks Sentry → info (bukan medium)
+    sent_secret = [x for x in F.items if x["source"] == "gitleaks" and "Sentry" in x["title"]]
+    assert sent_secret and sent_secret[0]["severity"] == "info", "Sentry verification.properties should be info FP"
+    assert any(x["source"] == "gitleaks" and x["severity"] == "medium" for x in F.items), "real secret should stay medium"
+    # P1: allowBackup eksplisit true → medium (bukan positif)
+    assert any(x["category"] == "MSTG-STORAGE-8" and not x.get("positive") for x in F.items), "allowBackup true must be a finding"
+    assert not any(x["category"] == "MSTG-STORAGE-8" and x.get("positive") for x in F.items), "allowBackup true must NOT be positive"
+    assert "MSTG-NETWORK-2" in cats, "cleartext rule missing"
+    assert "MSTG-CRYPTO-2" in cats, "unauth-CBC rule missing"
+    rasp = [x for x in F.items if x["category"] == "MSTG-RESILIENCE-4"]
+    assert rasp and rasp[0].get("positive") and "frida" in rasp[0]["why"].lower(), "RASP rule must mention instrumentation impact"
+    # gap#1: deteksi lib keamanan native by-filename (fungsi murni)
+    sl = detect_security_libs({"libts.so", "libsqlcipher.so", "libflutter.so"})
+    assert {x["so"] for x in sl} == {"libts.so", "libsqlcipher.so"}, "security-lib filename match"
+    assert any(x["cls"] == "resilience" for x in sl) and any(x["cls"] == "storage" for x in sl), "security-lib class split"
+    assert detect_security_libs({"libfoo.so"}) == [], "no false security-lib match"
+    # gap#2: scan secret di string biner (AWS AKIA dkk) — gitleaks lewati .so
+    es = scan_embedded_secrets("x " + "AKIA" + "TESTFAKEKEY00000" + " y ghp_" + "a" * 36 + " z")
+    assert {s["type"] for s in es} == {"AWS access key", "GitHub token"}, "embedded-secret match"
+    assert scan_embedded_secrets("no secrets here, just AKIA short") == [], "no false secret match"
+    assert "MSTG-CODE-1" in cats, "janus rule missing"
+    assert any(x["severity"] == "high" for x in F.items), "no high finding"
+    assert any(x.get("why") for x in F.items if x["severity"] == "high"), "high finding lacks 'why'"
+    assert all(x.get("impact") for x in F.items if x["severity"] in ("high", "medium")), "high/medium finding lacks 'impact'"
+    # peredam noise + P3: framework/permission-guarded -> info, custom unguarded -> medium
+    exp = {x["location"]: x["severity"] for x in F.items if x["category"] == "MSTG-PLATFORM-1"}
+    assert exp.get("com.x.Evil") == "medium", "custom unguarded exported should be medium"
+    assert exp.get("androidx.profileinstaller.ProfileInstallReceiver") == "info", "androidx should be info"
+    assert exp.get("com.x.Guarded") == "info", "permission-guarded exported should be info (P3)"
+    assert any("IMPLISIT" in x["evidence"] for x in F.items if x["location"] == "com.x.Evil"), "implicit export flagged"
+    # P2: provider ter-ekspor tanpa proteksi -> high (grant), webview+js -> medium
+    assert any(x["category"] == "MSTG-PLATFORM-2" and x["severity"] == "high" and "Prov" in x["location"] for x in F.items), "unprotected provider should be high"
+    assert any(x["category"] == "MSTG-PLATFORM-2" and "WebView" in x["title"] for x in F.items), "webview rule missing"
+    # sentry disabled -> info, bukan low
+    sentry = [x for x in F.items if x["category"] == "MSTG-STORAGE-3"]
+    assert sentry and sentry[0]["severity"] == "info", "disabled Sentry should be info"
+    assert "MSTG-NETWORK-3" in cats, "user-CA trust rule missing"
+    assert "MSTG-RESILIENCE-2" in cats, "obfuscation rule missing"
+    goods = [x for x in F.items if x.get("positive")]
+    assert len(goods) >= 2, "positive findings missing"
+    assert all(g["severity"] == "info" and not g.get("impact") for g in goods), "positive must be info & no impact"
+    gtitles = " ".join(g["title"] for g in goods)
+    assert "pinning di level kode Dart" in gtitles, "P2: Dart TLS-pinning positive missing"
+    assert "flutter_secure_storage" in gtitles, "P2: secure storage positive missing"
+    rep0 = build("x", facts, re_facts, F)
+    assert rep0["summary"]["good"] == len(goods), "good count mismatch"
+    assert rep0["summary"]["counts"]["info"] == sum(1 for x in F.items if x["severity"] == "info" and not x.get("positive")), "positives leaked into info count"
+    titles = " ".join(x["title"] for x in F.items)
+    assert "skema kustom" in titles, "custom deeplink rule missing"
+    assert "autoVerify" in titles, "unverified applink rule missing"
+    rep = build("x.apk", facts, re_facts, F)
+    assert rep["summary"]["counts"]["high"] >= 1
+    # P4: floor — ada HIGH needs-dynamic (Firebase) → skor <= 70
+    assert rep["summary"]["score"] <= HIGH_FLOOR, "unresolved HIGH must floor score"
+    assert rep["summary"]["in_scope"] is True
+    json.dumps(rep)  # serializable
+    # P4: app native → tak diberi skor /100 (di luar cakupan)
+    repn = build("n.apk", {**facts, "is_flutter": False}, {}, Findings())
+    assert repn["summary"]["score"] is None and repn["summary"]["in_scope"] is False, "native must be out-of-scope (no score)"
+    # P4+: HIGH suspected saja → soft-cap 85 (bukan floor 70)
+    S = Findings()
+    S.add("blutter", "high", "suspected", "MSTG-CRYPTO-2", "cbc", "libapp.so", "x", "pakai GCM", impact="y")
+    assert build("s", {"is_flutter": True, "target_sdk": 36}, {}, S)["summary"]["score"] == HIGH_SOFT_CAP, "suspected-high must soft-cap at 85"
+
+    # P1: atribut ABSEN tak boleh jadi centang hijau palsu (default platform diperhitungkan)
+    G = Findings()
+    apply_rules({"package": "y", "target_sdk": 26, "min_sdk": 21, "permissions": [],
+                 "exported": [], "cleartext_attr": None, "allow_backup_attr": None, "sig_v2": True}, {}, [], G)
+    gg = [(x["category"], bool(x.get("positive"))) for x in G.items]
+    assert ("MSTG-STORAGE-8", False) in gg and ("MSTG-STORAGE-8", True) not in gg, "absent allowBackup must be finding not positive"
+    assert ("MSTG-NETWORK-2", False) in gg and ("MSTG-NETWORK-2", True) not in gg, "targetSdk<28 cleartext default must be flagged, no HTTPS positive"
+    assert CONF_FACTOR["needs-dynamic"] < CONF_FACTOR["confirmed"], "confidence weighting broken"
+
+    # P3: uji extractor manifest struktural (parse_components) tanpa APK — fixture lxml
+    from lxml import etree
+    NS2 = "{http://schemas.android.com/apk/res/android}"
+    appx = etree.fromstring(
+        '<application xmlns:android="http://schemas.android.com/apk/res/android">'
+        '<activity android:name=".Main"><intent-filter>'
+        '<action android:name="android.intent.action.MAIN"/>'
+        '<category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>'
+        '<activity android:name=".Impl"><intent-filter>'
+        '<action android:name="android.intent.action.VIEW"/></intent-filter></activity>'
+        '<receiver android:name=".Guard" android:exported="true" android:permission="p.P"/>'
+        '<activity android:name=".Exp" android:exported="true"/>'
+        '<activity android:name=".Priv" android:exported="false"/>'
+        '<provider android:name=".Prov" android:exported="true" android:grantUriPermissions="true"/>'
+        '</application>')
+    pc = parse_components(appx, NS2)
+    e = set(pc["exported"])
+    assert ".Main" not in e and ".Priv" not in e, "launcher & exported=false must be excluded"
+    assert {".Impl", ".Guard", ".Exp", ".Prov"} <= e, "explicit+implicit+guarded+provider must be exported"
+    assert pc["exported_guard"][".Impl"]["implicit"] is True, "implicit export must be flagged"
+    assert pc["exported_guard"][".Guard"]["permission"] == "p.P", "permission guard must be captured"
+    assert any(p["name"] == ".Prov" and p["grant"] for p in pc["providers"]), "grantUri provider must be captured"
+    print(f"selfcheck OK: {len(F.items)} findings, score {rep['summary']['score']}, cats={sorted(cats)}")
+
+
+if __name__ == "__main__":
+    _selfcheck()
