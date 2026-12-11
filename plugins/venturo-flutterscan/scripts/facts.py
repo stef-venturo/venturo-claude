@@ -1,5 +1,5 @@
-"""Fakta dari APK: manifest/sertifikat (androguard) + kode Dart (output Blutter atau
-string mentah libapp.so). Tidak menilai apa pun; penilaian ada di rules.py."""
+"""Fakta dari APK: manifest/sertifikat (androguard) + string mentah kode Dart (libapp.so).
+Tidak menilai apa pun; penilaian ada di rules.py."""
 from __future__ import annotations
 
 import base64
@@ -168,47 +168,6 @@ def _grep(txt: str, pattern: str, limit: int = 10) -> list[str]:
     return out
 
 
-def detect_obfuscation(out_dir: str) -> dict:
-    """Dart --obfuscate mengganti URL library jadi token acak ('// lib: , url: aAe')
-    alih-alih 'package:foo/bar.dart'. Rasio URL non-paket tinggi -> terobfuscate.
-
-    Dua jebakan yang dulu bikin salah:
-      1) build NORMAL menata asm per-paket (nested) → glob non-rekursif ketemu 0 file.
-      2) field `lib:` SERING kosong walau non-obf; sinyal asli ada di field `url:`.
-    """
-    asm = Path(out_dir) / "asm"
-    files = sorted(asm.rglob("*.dart"))[:1000]  # rekursif: normal nested, obf flat
-    if not files:
-        return {}
-    real = garb = 0
-    samples = []
-    url_rx = re.compile(r"// lib: .*?, url: (.*)")
-    for p in files:
-        try:
-            with p.open("r", encoding="utf-8", errors="ignore") as fh:
-                first = fh.readline()
-        except OSError:
-            continue
-        m = url_rx.match(first)
-        if not m:
-            continue
-        url = m.group(1).strip()
-        # URL library asli: 'package:..', 'dart:..', atau path ber-'/'. Selain itu = acak.
-        if url.startswith(("package:", "dart:")) or "/" in url:
-            real += 1
-        else:
-            garb += 1
-            if len(samples) < 4:
-                samples.append(first.strip())
-    total = real + garb
-    if total == 0:
-        return {}
-    ratio = garb / total
-    # obf nyata ~1.0, non-obf ~0.0 → ambang 0.5 memisah bersih (dulu 0.8 meleset di 0.788)
-    return {"obfuscated": ratio >= 0.5, "obf_ratio": round(ratio, 3),
-            "obf_total": total, "obf_samples": samples}
-
-
 # domain library/dokumentasi/infra yang BUKAN backend app (buang dari daftar host).
 _HOST_BLOCK = ("flutter.dev", "dart.dev", "github", "gstatic", "pub.dev", "pub.dartlang",
                "sentry.io", "mozilla", "googleapis", "schemas.android", "android.com",
@@ -216,17 +175,6 @@ _HOST_BLOCK = ("flutter.dev", "dart.dev", "github", "gstatic", "pub.dev", "pub.d
                "cloudflare", "jquery", "kotlinlang", "jetbrains", "example.com", "example.org",
                "localhost", "127.0.0.1", "google.com", "gradle.org", "openssl", "zlib",
                "ietf.org", "rfc-editor", "w3schools", "developer.android", "ngrok", "ibm.com")
-
-# --- Panen endpoint dari output Blutter (lebih lengkap dari allowlist regex pp.txt) ---
-# File app yang lazim memuat endpoint (heuristik NAMA FILE, general, bukan nama app).
-_NET_FILE = re.compile(r"(api|client|service|repo|network|endpoint|http|dio|remote|datasource|_url|baseurl|graphql)", re.I)
-# skeleton tanggal/jam intl ("/M/d", "/HH:mm") sering ketangkep sbg "path" → buang.
-_DATE_SKEL = re.compile(r"^/[yMdHmsEaGQLwWkKSzZ.:_\- /]+$")
-_PATH_EXT = (".dart", ".html", ".png", ".jpg", ".jpeg", ".svg", ".json", ".webp", ".css",
-             ".js", ".ttf", ".otf", ".gif", ".ico", ".xml", ".yaml", ".properties")
-_URL_LIT = re.compile(r'"(https?://[^"\s]+)"')
-_PATH_LIT = re.compile(r'"(/[A-Za-z][A-Za-z0-9/_{}.\-]+)"')
-_EP_CAP = 300  # app riset besar punya ~171; batas longgar biar app besar tak terpotong, tapi tetap berbatas
 
 # RASP / anti-tamper (proteksi runtime). Sinyal spesifik & jarang muncul selain utk deteksi,
 # jadi FP rendah. Postur baik (positif); juga penanda uji dinamis oleh tim security bakal terhalang.
@@ -280,7 +228,7 @@ _SECRET_RX = (
 
 
 def scan_embedded_secrets(txt: str) -> list[dict]:
-    """Cari pola secret low-FP di teks (string libapp.so / output Blutter)."""
+    """Cari pola secret low-FP di teks (string libapp.so)."""
     out: list[dict] = []
     for label, rx in _SECRET_RX:
         for m in sorted(set(re.findall(rx, txt)))[:5]:
@@ -346,70 +294,9 @@ def scan_backend_keys(txt: str) -> list[dict]:
     return out
 
 
-def _clean_ep(p: str) -> str | None:
-    """Saring string yang jelas BUKAN endpoint (skeleton tanggal intl, aset, path file/doc)."""
-    p = p.rstrip(".,")
-    if len(p) < 2 or _DATE_SKEL.match(p):
-        return None
-    low = p.lower()
-    if any(low.endswith(e) for e in _PATH_EXT) or "/lib/" in low or ".dev/" in low or "/docs/" in low:
-        return None
-    return p
-
-
-def _app_pkg_dirs(asm: Path) -> list[Path]:
-    """Folder paket app di output Blutter = subdir asm/ (bukan SDK flutter/dart) yang memuat
-    main.dart. GENERAL: tak bergantung nama app, cuma struktur entrypoint Flutter. Kosong bila
-    app di-obfuscate (nama paket teracak → tak ada main.dart kebaca)."""
-    try:
-        return [d for d in asm.iterdir() if d.is_dir() and not d.name.startswith(".")
-                and d.name not in ("flutter", "dart") and (d / "main.dart").exists()]
-    except OSError:
-        return []
-
-
-def _harvest_endpoints(out_dir: str, txt: str) -> tuple[list[str], list[str]]:
-    """Endpoint+host dari output Blutter, dua mode auto (keduanya general, nol nama app di kode):
-    - SCOPED (app TAK obfuscate): paket app punya main.dart → panen literal URL/path dari file
-      bernuansa network (nama file api/client/service/...). Bersih & presisi.
-    - POOL (app obfuscate): tak ada paket app → jatuh ke string pool pp.txt + filter noise. Lebih
-      berisik (campur nama rute), wajar utk daftar KANDIDAT; runtime yang mengkonfirmasi."""
-    asm = Path(out_dir) / "asm"
-    paths: set[str] = set()
-    hosts: set[str] = set()
-    pkgs = _app_pkg_dirs(asm) if asm.is_dir() else []
-    if pkgs:  # --- SCOPED ---
-        for pk in pkgs:
-            for f in pk.rglob("*.dart"):
-                if not _NET_FILE.search(f.name):
-                    continue
-                try:
-                    t = f.read_text("utf-8", "ignore")
-                except OSError:
-                    continue
-                for u in _URL_LIT.findall(t):
-                    m = re.match(r'https?://([^/"\s]+)(/[^"\s]*)?', u)
-                    if not m:
-                        continue
-                    h = m.group(1).lower()
-                    if "." in h and not any(b in h for b in _HOST_BLOCK):
-                        hosts.add(h)
-                    if m.group(2) and (cp := _clean_ep(m.group(2))):
-                        paths.add(cp)
-                for r in _PATH_LIT.findall(t):
-                    if cp := _clean_ep(r):
-                        paths.add(cp)
-    else:  # --- POOL (obfuscate): string asm sering tak ter-inline → pakai pp.txt ---
-        for r in _PATH_LIT.findall(txt):
-            if cp := _clean_ep(r):
-                paths.add(cp)
-    return sorted(paths), sorted(hosts)
-
-
 def _facts_from_text(txt: str) -> dict:
-    """Ekstraksi fakta berbasis-TEKS. Jalan di pp.txt (output Blutter) MAUPUN string
-    mentah libapp.so (fallback tanpa RE) — regex-nya identik, jadi sinyal bertahan
-    walau Blutter gagal (mis. versi Dart belum didukung). Lihat mine_blutter / mine_strings."""
+    """Ekstraksi fakta berbasis-TEKS dari string mentah libapp.so (lihat mine_strings).
+    Version-proof: tak bergantung versi Dart, tanpa decompile."""
     TLD = r"(?:id|app|com|io|net|co|org|dev|xyz|co\.id|or\.id|cloud|site|tech|info|biz|my\.id)"
     # ekstrak HOST saja (tanpa path), lalu buang domain library/dokumentasi (FP di laporan)
     HOST_BLOCK = _HOST_BLOCK
@@ -426,7 +313,7 @@ def _facts_from_text(txt: str) -> dict:
     # ("http://host/api/.."). Sebelumnya hanya yang berdiri sendiri → URL penuh luput.
     ep_rx = re.compile(r'(?:https?://[A-Za-z0-9.:_-]+)?(/(?:v[0-9]|login|api|auth|user|oauth)[A-Za-z0-9/_{}.-]*)', re.I)
     endpoints = sorted(set(ep_rx.findall(txt)))
-    # jumlah path 'package:xxx/yyy.dart' yang KEBACA → indikator obfuscation tanpa Blutter:
+    # jumlah path 'package:xxx/yyy.dart' yang KEBACA → indikator obfuscation:
     # app TAK di-obfuscate menyisakan banyak nama paket utuh; --obfuscate mengacaknya habis.
     readable_dart_pkgs = len(set(re.findall(r'package:[a-z0-9_]+/[a-z0-9_/]+\.dart', txt)))
     return {
@@ -480,7 +367,7 @@ def _facts_from_text(txt: str) -> dict:
         "raw_rasp": _grep(txt, _RASP_RX),
         "webview": bool(re.search(r"webview_flutter|InAppWebView|WebViewController|android\.webkit\.WebView", txt)),
         "webview_js": bool(re.search(r"JavascriptMode\.unrestricted|setJavaScriptEnabled|addJavascriptChannel|javaScriptEnabled", txt)),
-        # baris mentah pp.txt (bukti yang bisa ditelusuri)
+        # baris mentah string libapp.so (bukti yang bisa ditelusuri)
         "raw_crypto": _grep(txt, r"AES_(?:GCM|CBC)|RSA_ECB_\w+|Hmac|HMAC|PKCS7"),
         "raw_sentry": _grep(txt, r"setUser|beforeSend|Sentry"),
         "raw_loc": _grep(txt, r"getPositionStream|Timer\.periodic|WorkManager|getCurrentPosition"),
@@ -489,28 +376,9 @@ def _facts_from_text(txt: str) -> dict:
     }
 
 
-def mine_blutter(out_dir: str) -> dict:
-    """RE penuh via output Blutter (pp.txt). Butuh Blutter sukses (versi Dart didukung)."""
-    pp = Path(out_dir) / "pp.txt"
-    if not pp.exists():
-        return detect_obfuscation(out_dir)  # pp hilang tapi asm bisa ada
-    txt = pp.read_text("utf-8", "ignore")
-    dvf = Path(out_dir) / ".dart_version"
-    dart_version = dvf.read_text("utf-8", "ignore").strip() if dvf.exists() else None
-    facts = {**detect_obfuscation(out_dir), "dart_version": dart_version,
-             "re_source": "blutter", **_facts_from_text(txt)}
-    # panen endpoint dari struktur asm (lebih lengkap dari allowlist regex pp.txt); kalau dapat,
-    # pakai itu dan gabung host. Kalau kosong (output aneh), pertahankan hasil regex teks.
-    eps, hosts = _harvest_endpoints(out_dir, txt)
-    if eps:
-        facts["endpoints"] = eps[:_EP_CAP]
-        facts["hosts"] = sorted(set(facts.get("hosts", [])) | set(hosts))[:20]
-    return facts
-
-
 def _ascii_strings(data: bytes, minlen: int = 6) -> str:
     """Implementasi 'strings' sederhana (tanpa dependensi biner). Ambil deret ASCII
-    cetak ber-panjang >= minlen. Deterministik; dipakai fallback RE tanpa Blutter."""
+    cetak ber-panjang >= minlen. Deterministik, tanpa dependensi biner."""
     out, buf = [], bytearray()
     for b in data:
         if 32 <= b < 127:
@@ -558,16 +426,14 @@ def _read_libapp(apk_path: str) -> bytes:
 
 
 def mine_strings(apk_path: str) -> dict:
-    """Fallback RE DETERMINISTIK tanpa Blutter: ambil string mentah libapp.so lalu
-    jalankan regex yang SAMA seperti mine_blutter. Version-proof (jalan di Dart versi
-    apa pun, termasuk yang belum didukung Blutter). Batas: tanpa decompile penuh, jadi
-    obfuscation & konteks kode (caller crypto) tak tersedia; sinyal berbasis-string
-    (endpoint/host/cleartext/firebase/AIza/nama-library pinning-crypto-webview) tetap hidup."""
+    """Fakta kode Dart dari string mentah libapp.so. Deterministik dan version-proof (jalan di
+    Dart versi apa pun). Batas: tanpa decompile, jadi app yang di-obfuscate hanya bisa ditandai
+    "kemungkinan", dan konteks pemanggil (mis. siapa memakai AES-CBC) tak terlihat."""
     data = _read_libapp(apk_path)
     if not data:
         return {}
     facts = _facts_from_text(_ascii_strings(data))
-    facts["re_source"] = "strings"   # penanda: RE-lite (tanpa Blutter)
+    facts["re_source"] = "strings"
     return facts
 
 
@@ -605,5 +471,5 @@ def _loc_stream(txt: str) -> bool:
     Dulu "API lokasi + Timer.periodic/WorkManager" juga dihitung, tapi teksnya satu binary
     utuh: timer milik fitur lain (OTP, debounce) ikut terhitung → alarm palsu di app yang
     cuma ambil lokasi sekali (getCurrentPosition). Polling via timer kini tak terdeteksi;
-    ponytail: butuh konteks pemanggil (Blutter asm) untuk mendeteksinya dengan benar."""
+    ponytail: butuh konteks pemanggil (decompile Dart) untuk mendeteksinya dengan benar."""
     return bool(re.search(_LOC_STREAM_RX, txt))

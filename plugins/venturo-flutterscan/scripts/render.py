@@ -15,7 +15,7 @@ from pathlib import Path
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 SEV_LABEL = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
-SOURCE_LABEL = {"androguard": "androguard", "blutter": "Blutter", "libapp-strings": "string libapp.so",
+SOURCE_LABEL = {"androguard": "androguard", "libapp-strings": "string libapp.so",
                 "gitleaks": "gitleaks"}
 # MSTG-<DOMAIN>-* -> halaman kategori OWASP MASVS v2 (diverifikasi live)
 MASVS_PAGE = {
@@ -169,41 +169,28 @@ def _controls_block(controls):
                     f'<span class="ctl-lbl">{esc(c["label"])}{tag}</span>{note}</div>')
     return ('<section class="controls"><h2>Checklist kontrol keamanan</h2>'
             '<div class="ctl-grid">' + "".join(rows) + '</div>'
-            '<p class="ctl-legend">✓ ada · ✗ tidak ada · ? belum dicek (butuh <code>--full</code>). '
+            '<p class="ctl-legend">✓ ada · ✗ tidak ada · ? tak bisa dipastikan dari APK ini. '
             '<b>diharapkan</b> = penting untuk tingkat sensitivitas app ini.</p></section>')
 
 
 def _endpoints_block(data):
-    """Peta endpoint sebagai SECTION (hasil panen statis) — bukan kebenam di detail satu temuan."""
+    """Server backend sebagai SECTION. Hanya host + JUMLAH jalur API: daftar jalur sengaja tak
+    ditampilkan (laporan bisa beredar, jangan jadi peta serangan; jalur dari string mentah juga
+    tak bisa diandalkan)."""
     ep = data.get("endpoints") or {}
-    paths, hosts = ep.get("paths") or [], ep.get("hosts") or []
-    if not paths and not hosts:
+    hosts, n = ep.get("hosts") or [], ep.get("path_count") or 0
+    if not hosts and not n:
         return ""
-    srcnote = {"blutter": "dari RE Blutter (akurat)",
-               "strings": "dari string mentah (fallback, bisa berisik)"}.get(ep.get("source"), "")
     host_html = "".join(f'<span class="ep-host">{esc(h)}</span>' for h in hosts) \
         or '<span class="muted">tak terdeteksi (mungkin di konfigurasi/runtime)</span>'
-    style = ('<style>.eptbl{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}'
-             '.eptbl th,.eptbl td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line2)}'
-             '.eptbl th{color:var(--muted);font-weight:600}.eptbl code{font-size:12px}'
-             '.ep-host{display:inline-block;background:var(--pre);border:1px solid var(--line2);'
-             'border-radius:4px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}'
-             '.ep-ul{columns:2;font-size:13px}@media(max-width:560px){.ep-ul{columns:1}}</style>')
-    m = ep.get("map") or {}
-    eps = m.get("endpoints") or []
-    n = len(eps) if eps else len(paths)
-    hdr = (style + '<section class="endpoints"><h2 class="sec" style="color:var(--navy);border-top-color:var(--line)">'
-           f'Peta endpoint — {n} jalur</h2><p>Host backend: {host_html}'
-           + (f' · <span class="muted">{esc(srcnote)}</span>' if srcnote else "") + "</p>")
-    # statis → method/auth belum diketahui; tampilkan daftar jalur unik, bukan kolom tanda-tanya
-    items = [e["path"] for e in eps] if eps else paths
-    rows = "".join(f"<li><code>{esc(p)}</code></li>" for p in items)
-    body = (f'<details class="ep-list"><summary>Lihat {len(items)} jalur</summary>'
-            f'<ul class="ep-ul">{rows}</ul></details>') if items else ""
-    hint = ('<p class="muted" style="font-size:13px">Ini kandidat <b>statis</b>: baru jalur + host. '
-            '<b>Verb (GET/POST) &amp; butuh-login belum diketahui</b> dari analisis statis; '
-            'cocokkan dengan kontrak API backend.</p>')
-    return hdr + body + hint + "</section>"
+    style = ('<style>.ep-host{display:inline-block;background:var(--pre);border:1px solid var(--line2);'
+             'border-radius:4px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}</style>')
+    return (style + '<section class="endpoints"><h2 class="sec" style="color:var(--navy);border-top-color:var(--line)">'
+            f'Server backend</h2><p>Host: {host_html}</p>'
+            f'<p class="muted" style="font-size:13px">{n} jalur API terbaca dari APK. Daftarnya sengaja '
+            'tidak ditampilkan: laporan ini bisa beredar, dan daftar jalur = peta untuk penyerang. '
+            'Keamanan API harus dijaga di server (otorisasi per user), bukan dengan menyembunyikan alamat.</p>'
+            '</section>')
 
 
 def render(data):
@@ -234,11 +221,11 @@ def render(data):
         notice = ('<div class="notice strong"><b>Aplikasi native — bukan Flutter.</b>'
                   'Pindai ini hanya <b style="display:inline">permukaan</b> (manifest, resources, secret). '
                   'Kode aplikasi (DEX/Kotlin) <b style="display:inline">tidak dibongkar/dianalisis</b> — '
-                  'Blutter khusus Flutter. Skor &amp; temuan hanya mencakup yang diperiksa, bukan logika aplikasi.</div>')
-    elif "blutter" not in tool_list:
-        notice = ('<div class="notice"><b>Mode cepat — kode Dart belum di-RE.</b>'
-                  'libapp.so belum dibongkar dengan Blutter, jadi temuan kripto, daftar endpoint, dan '
-                  'obfuscation belum dinilai. Jalankan dengan <code>--full</code> untuk analisis penuh.</div>')
+                  'pemindai kode ini khusus Flutter. Skor &amp; temuan hanya mencakup yang diperiksa, bukan logika aplikasi.</div>')
+    elif "libapp-strings" not in tool_list:
+        notice = ('<div class="notice"><b>Kode Dart tidak terbaca.</b>'
+                  'APK ini tidak memuat libapp.so (biasanya build debug), jadi temuan kripto, pinning, '
+                  'server backend, dan obfuscation belum dinilai. Pindai APK build rilis.</div>')
     else:
         notice = ""
 
@@ -489,9 +476,9 @@ TEMPLATE = """<!doctype html>
   <ul>
     <li><b>Statis saja</b> — aplikasi tidak dijalankan; perilaku runtime &amp; sisi server tidak diuji.</li>
     <li><b>Tidak diperiksa:</b> proteksi runtime (FLAG_SECURE/anti-screenshot, deteksi root/tamper, mutabilitas PendingIntent), konfigurasi WebView saat berjalan, dan <i>aturan keamanan Firebase sebenarnya</i> (hanya bisa dipastikan dengan uji dinamis).</li>
-    <li><b>Aplikasi native</b> (non-Flutter): kode DEX/Kotlin tidak dibongkar — Blutter khusus Dart/Flutter.</li>
+    <li><b>Aplikasi native</b> (non-Flutter): kode DEX/Kotlin tidak dibongkar, pemindai ini khusus Dart/Flutter.</li>
     <li>Temuan <code>needs-dynamic</code>/<code>suspected</code> adalah indikasi, <b>perlu konfirmasi</b> manual atau pengujian dinamis.</li>
-    <li>Deteksi kripto/pinning/WebView berbasis pola pada hasil RE — <b>keberadaan pola ≠ bukti pasti</b> implementasi aman/tidak.</li>
+    <li>Deteksi kripto/pinning/WebView berbasis pola pada string kode Dart — <b>keberadaan pola ≠ bukti pasti</b> implementasi aman/tidak.</li>
   </ul>
 </section>
 <footer>flutterscan — laporan klasifikasi statis (non-AI). Kategori: OWASP MASVS/MSTG. Nilai kredensial diredaksi.
@@ -514,22 +501,18 @@ def _selfcheck():
     data = {
         "target": {"app_name": "T", "package": "x.y", "version_name": "1", "flutter": True,
                    "dart_version": "3.10.8", "min_sdk": 24, "target_sdk": 36},
-        "scan": {"static_tools": ["androguard", "blutter"], "timestamp": "now"},
+        "scan": {"static_tools": ["androguard", "libapp-strings"], "timestamp": "now"},
         "summary": {"score": 39, "counts": {"high": 1, "medium": 2, "low": 1, "info": 1}, "rasp": True},
         "context": {"level": "high", "signals": ["punya endpoint login/auth/token", "akses lokasi"]},
         "controls": [
             {"id": "pinning", "label": "Certificate pinning (anti-MITM)", "state": "absent", "relevant": True, "note": ""},
             {"id": "cleartext", "label": "Blokir trafik HTTP polos (cleartext)", "state": "present", "relevant": True, "note": ""},
-            {"id": "secure_storage", "label": "Secure storage untuk data sensitif", "state": "unknown", "relevant": False, "note": "butuh --full"},
+            {"id": "secure_storage", "label": "Secure storage untuk data sensitif", "state": "unknown", "relevant": False, "note": "tak bisa dicek: tak ada libapp.so"},
             {"id": "rasp", "label": "Proteksi runtime (RASP/anti-tamper)", "state": "present", "relevant": True, "note": ""},
         ],
-        "endpoints": {"paths": ["/api/v1/login", "/me/orders/{id}"], "hosts": ["api.x.y"], "source": "blutter",
-                      "map": {"endpoints": [
-                          {"method": "?", "path": "/api/v1/login", "source": "static", "auth": "unknown", "count": 0, "hosts": []},
-                          {"method": "?", "path": "/me/orders/{id}", "source": "static", "auth": "unknown", "count": 0, "hosts": []}],
-                          "counts": {"total": 2, "static_only": 2}, "static_hosts": ["api.x.y"]}},
+        "endpoints": {"hosts": ["api.x.y"], "path_count": 2},
         "findings": [
-            {"id": "F1", "source": "blutter", "severity": "high", "confidence": "suspected",
+            {"id": "F1", "source": "libapp-strings", "severity": "high", "confidence": "suspected",
              "category": "MSTG-CRYPTO-2", "cwe": "CWE-326", "title": "AES/CBC",
              "location": "libapp.so", "evidence": "CBC <b>no mac</b>", "remediation": "GCM",
              "detail": "line1 AES_CBC_PKCS7Padding here\nline2 <evil> plain",
@@ -551,9 +534,9 @@ def _selfcheck():
     assert "Postur baik" in out and 'data-sev="good"' in out, "positive section missing"
     assert "✓ Baik" in out and '<p class="benefit">' in out, "positive card styling missing"
     assert out.index('data-sev="medium"') < out.index('Postur baik'), "positives not after vulns"
-    assert "string libapp.so" in out, "fallback source must be labelled honestly, not as Blutter"
-    assert "Peta endpoint" in out and "/me/orders/{id}" in out and "api.x.y" in out, "endpoint section missing"
-    assert "belum diketahui" in out, "static endpoint hint missing"
+    assert "string libapp.so" in out, "source must be labelled honestly"
+    assert "Server backend" in out and "api.x.y" in out and "2 jalur API" in out, "backend section missing"
+    assert "/api/v1/login" not in out, "daftar jalur API tak boleh tampil di laporan"
     assert out.index('data-sev="high"') < out.index('data-sev="medium"'), "not sorted by sev"
     assert "<details class=\"detail\">" in out, "detail block missing"
     assert "<mark>AES_CBC_PKCS7Padding</mark>" in out, "highlight not applied"
@@ -570,16 +553,17 @@ def _selfcheck():
     assert "aibox" not in out and "Lapisan AI" not in out and "uji dinamis</h2>" not in out, "AI/dynamic UI must be gone"
     assert masvs_url("MSTG-ARCH-2") is None, "ARCH should not link"
     assert "Platform</span><span class=\"mv\">Flutter · Dart 3.10.8" in out, "platform meta wrong"
-    # notice: native → banner kuat; flutter+blutter → tak ada banner; fallback string → banner mode cepat
+    # notice: native → banner kuat; flutter rilis → tak ada banner; tanpa libapp.so → banner jujur
     nat = render({**data, "target": {**data["target"], "flutter": False},
                   "summary": {**data["summary"], "in_scope": False, "score": None}})
     assert '<div class="notice strong">' in nat, "native app must show surface-only banner"
     assert "Di luar cakupan" in nat and "/100" not in nat.split("</header>")[0], "native must hide /100 score"
     assert "temuan HIGH" in out, "in-scope app with a high finding must flag HIGH on cover"
     assert '<div class="hichip">' not in nat, "native (no score) must not show HIGH chip"
-    assert '<div class="notice' not in out, "flutter full scan should have no notice banner"
-    lite = render({**data, "scan": {**data["scan"], "static_tools": ["androguard", "libapp-strings"]}})
-    assert "Mode cepat" in lite, "string fallback must show the quick-mode banner"
+    assert '<div class="notice' not in out, "flutter release scan should have no notice banner"
+    dbg = render({**data, "scan": {**data["scan"], "static_tools": ["androguard"]}})
+    assert "Kode Dart tidak terbaca" in dbg, "no libapp.so must show an honest banner"
+    assert "--full" not in out + dbg + nat and "Blutter" not in out + dbg + nat, "mode lengkap sudah dicopot"
     # gitleaks diminta tapi tak jalan → banner jujur
     gln = render({**data, "scan_meta": {"gitleaks": {"requested": True, "ran": False, "reason": "biner absen"}}})
     assert "Scan secret TIDAK dijalankan" in gln, "gitleaks-not-run must surface in report"

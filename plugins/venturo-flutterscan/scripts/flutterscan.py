@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """flutterscan: classifier statis non-AI untuk APK Flutter.
 
-APK (+ opsional output Blutter, + opsional gitleaks) -> laporan (dict/JSON).
+APK (+ opsional gitleaks) -> laporan (dict/JSON).
 Deterministik, tanpa AI: fakta (facts.py) -> aturan (rules.py) -> temuan + skor (findings.py).
 File ini merakit laporan + selfcheck; dipanggil lewat cli.py.
 """
@@ -11,13 +11,13 @@ import json
 import re
 from datetime import datetime, timezone
 
-from facts import (_facts_from_text, android_plugins, _loc_stream, _nsc_cleartext_domains, apk_facts, detect_security_libs, mine_blutter, mine_strings,
+from facts import (_facts_from_text, android_plugins, _loc_stream, _nsc_cleartext_domains, apk_facts, detect_security_libs, mine_strings,
                    parse_components, run_gitleaks, GitleaksSkipped, scan_backend_keys, scan_embedded_secrets)
 from findings import CONF_FACTOR, DANGEROUS, HIGH_FLOOR, HIGH_SOFT_CAP, SEV_PENALTY, Findings, compute_score
 from rules import NOT_OBF_TITLE, _backend_key_findings, apply_rules
 
 # dipakai cli.py lewat `import flutterscan as fscan`
-__all__ = ["apk_facts", "mine_blutter", "mine_strings", "run_gitleaks", "Findings", "apply_rules",
+__all__ = ["apk_facts", "mine_strings", "run_gitleaks", "Findings", "apply_rules",
            "build", "compute_score"]
 
 # --- konteks aplikasi & checklist kontrol (bahan laporan; dibaca render.py) ---
@@ -62,15 +62,18 @@ def _controls(facts: dict, re_facts: dict, sens: str) -> list[dict]:
     """Checklist kontrol: ADA / TIDAK ADA / belum dicek — supaya absennya kontrol
     KELIHATAN (bukan hilang karena tak jadi temuan). `relevant` naik untuk app
     sensitif; render menandai WARNING bila kontrol relevan tapi absen."""
-    has_re = bool(re_facts)
+    has_re = bool(re_facts)   # False = tak ada libapp.so (build debug / bukan Flutter)
     nsc = facts.get("nsc") or {}
+    no_dart = "tak bisa dicek: tak ada libapp.so (build debug / bukan Flutter)"
+    rp = re_facts.get("readable_dart_pkgs", 0)
+    obf_unknown = not has_re or 0 < rp < 20   # ambang sama dengan rules.py (obfuscation)
 
     def ctl(cid, label, present, relevant, note="", unknown=False):
         return {"id": cid, "label": label,
                 "state": "unknown" if unknown else ("present" if present else "absent"),
                 "relevant": relevant, "note": note}
 
-    pin_note = "" if (has_re or nsc.get("found")) else "pinning level-Dart hanya dicek dengan --full (Blutter)"
+    pin_note = "" if (has_re or nsc.get("found")) else "pinning level-Dart " + no_dart
     return [
         ctl("pinning", "Certificate pinning (anti-MITM)",
             bool(nsc.get("pinning") or re_facts.get("tls_pinning")), sens in ("high", "medium"), pin_note),
@@ -80,13 +83,13 @@ def _controls(facts: dict, re_facts: dict, sens: str) -> list[dict]:
         ctl("debuggable", "Build rilis non-debuggable", not facts.get("debuggable"), True),
         ctl("signing", "Signing modern (v2/v3)", bool(facts.get("sig_v2") or facts.get("sig_v3")), True),
         ctl("secure_storage", "Secure storage untuk data sensitif", re_facts.get("secure_storage"),
-            sens == "high", "" if has_re else "hanya dicek dengan --full (Blutter)", unknown=not has_re),
-        ctl("obfuscation", "Obfuscation kode Dart (anti-RE)", re_facts.get("obfuscated"),
-            sens == "high", "" if has_re else "hanya dicek dengan --full (Blutter)", unknown=not has_re),
+            sens == "high", "" if has_re else no_dart, unknown=not has_re),
+        ctl("obfuscation", "Obfuscation kode Dart (anti-RE)", has_re and rp == 0,
+            sens == "high", "" if has_re else no_dart, unknown=obf_unknown),
         ctl("rasp", "Proteksi runtime (RASP/anti-tamper)", re_facts.get("rasp"),
             sens == "high",
             "ADA → tahan terhadap root/instrumentasi; uji dinamis perlu menangani RASP dulu"
-            if re_facts.get("rasp") else ("hanya dicek dengan --full (Blutter)" if not has_re else ""),
+            if re_facts.get("rasp") else (no_dart if not has_re else ""),
             unknown=not has_re and not re_facts.get("rasp")),
     ]
 
@@ -101,13 +104,11 @@ def build(apk_path, facts, re_facts, F) -> dict:
         "target": {
             "app_name": facts.get("package", "?"), "package": facts.get("package"),
             "version_name": facts.get("version_name"), "flutter": facts.get("is_flutter"),
-            "dart_version": re_facts.get("dart_version"),
             "min_sdk": facts.get("min_sdk"), "target_sdk": facts.get("target_sdk"),
         },
         "scan": {
             "static_tools": ["androguard"] + (["gitleaks"] if any(x["source"] == "gitleaks" for x in F.items) else [])
-            + ([("libapp-strings" if re_facts.get("re_source") == "strings" else "blutter")]
-               if re_facts else []),
+            + (["libapp-strings"] if re_facts else []),
             "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         },
         "summary": {"score": score, "in_scope": in_scope, "counts": counts, "good": good_count,
@@ -116,9 +117,9 @@ def build(apk_path, facts, re_facts, F) -> dict:
                     "rasp": bool(re_facts.get("rasp")), "rasp_signals": re_facts.get("rasp_signals") or []},
         "context": _sensitivity(facts, re_facts),
         "controls": _controls(facts, re_facts, _sensitivity(facts, re_facts)["level"]),
-        # peta endpoint top-level → tampil jadi SECTION di laporan (bukan kebenam di detail 1 temuan)
-        "endpoints": {"paths": re_facts.get("endpoints", []), "hosts": re_facts.get("hosts", []),
-                      "source": re_facts.get("re_source")},
+        # host backend saja; jalur API cuma dihitung. Daftar jalur sengaja tak ditulis: laporan bisa
+        # beredar (jangan jadi peta serangan), dan jalur dari string mentah tak bisa diandalkan.
+        "endpoints": {"hosts": re_facts.get("hosts", []), "path_count": len(re_facts.get("endpoints") or [])},
         "findings": F.items,
         # aturan akses backend (Firebase Rules / Supabase RLS): tak terlihat statik, wajib dicek manusia
         "must_check": [{"id": x["id"], "title": x["title"], "steps": x["must_check"]}
@@ -134,12 +135,27 @@ def _selfcheck() -> None:
     assert _loc_stream("getPositionStream"), "stream lokasi langsung terdeteksi"
     Fs = Findings()
     apply_rules({}, {"re_source": "strings", "loc_stream": True}, [], Fs)
-    assert all(x["source"] != "blutter" for x in Fs.items), "fallback string tak boleh berlabel blutter"
-    # app TIDAK di-obfuscate = low di dua mode (dulu: info, dan diam total kalau Blutter jalan)
-    for rf in ({"obfuscated": False, "obf_ratio": 0.1}, {"re_source": "strings", "readable_dart_pkgs": 600}):
-        Fo = Findings()
-        apply_rules({}, rf, [], Fo)
-        assert any(x["title"] == NOT_OBF_TITLE and x["severity"] == "low" for x in Fo.items), rf
+    assert all(x["source"] in ("androguard", "libapp-strings") for x in Fs.items), "sumber temuan harus jujur"
+    # obfuscation dari nama paket terbaca: banyak = low, nol = kemungkinan obfuscate, tengah = tak pasti
+    def _obf(rp):
+        Fo = Findings(); apply_rules({}, {"re_source": "strings", "readable_dart_pkgs": rp}, [], Fo)
+        return [(x["severity"], x["title"]) for x in Fo.items if x["category"] == "MSTG-RESILIENCE-2"]
+    assert _obf(600) == [("low", NOT_OBF_TITLE)], _obf(600)
+    assert _obf(0)[0][1].startswith("Kode Dart kemungkinan di-obfuscate"), _obf(0)
+    assert _obf(5)[0][1] == "Status obfuscation Dart tak dapat dipastikan", _obf(5)
+    ctl = {c["id"]: c for c in _controls({}, {"re_source": "strings", "readable_dart_pkgs": 0}, "low")}
+    assert ctl["obfuscation"]["state"] == "present", "rp=0 -> obfuscation ada (kemungkinan)"
+    ctl = {c["id"]: c for c in _controls({}, {"re_source": "strings", "readable_dart_pkgs": 600}, "low")}
+    assert ctl["obfuscation"]["state"] == "absent", "banyak paket terbaca -> obfuscation tidak ada"
+    ctl = {c["id"]: c for c in _controls({}, {}, "low")}
+    assert ctl["obfuscation"]["state"] == "unknown" and "libapp.so" in ctl["obfuscation"]["note"], "tanpa libapp -> unknown"
+    # laporan TIDAK memuat daftar jalur API (peta serangan), hanya host + jumlah
+    erf = {"re_source": "strings", "hosts": ["api.x.id"], "endpoints": ["/api/v1/login", "/api/v1/users"]}
+    Fe = Findings(); apply_rules({"is_flutter": True}, erf, [], Fe)
+    epr = build("e.apk", {"is_flutter": True}, erf, Fe)
+    assert epr["endpoints"] == {"hosts": ["api.x.id"], "path_count": 2}, epr["endpoints"]
+    assert any(x["category"] == "MSTG-ARCH-2" and "2 jalur API" in x["evidence"] for x in Fe.items), "ARCH-2 hitung jalur"
+    assert "/api/v1/" not in json.dumps(epr), "jalur API tak boleh bocor ke JSON laporan (termasuk detail temuan)"
     F = Findings()
     facts = {"package": "x", "min_sdk": 24, "target_sdk": 36, "is_flutter": True,
              "permissions": ["android.permission.WRITE_EXTERNAL_STORAGE"],
@@ -158,7 +174,6 @@ def _selfcheck() -> None:
                            {"scheme": "https", "host": "example.com", "autoverify": False}]}
     re_facts = {"aes_cbc": True, "aes_gcm": False, "hmac": False, "endpoints": ["/login"], "hosts": ["api.x.id"],
                 "sentry_setuser": True, "sentry_disabled": True, "raw_sentry": ["Sentry disabled: SENTRY_DSN"],
-                "obfuscated": True, "obf_ratio": 0.99, "obf_samples": ["// lib: , url: AAh"],
                 "tls_pinning": True, "secure_storage": True, "webview": True, "webview_js": True,
                 "rasp": True, "rasp_signals": ["freerasp", "talsec"], "raw_rasp": ["freeRASP init"]}
     apply_rules(facts, re_facts, [{"RuleID": "generic-api-key", "File": "/a/b.xml"},
@@ -327,7 +342,7 @@ def _selfcheck() -> None:
     assert repn["summary"]["score"] is None and repn["summary"]["in_scope"] is False, "native must be out-of-scope (no score)"
     # P4+: HIGH suspected saja → soft-cap 85 (bukan floor 70)
     S = Findings()
-    S.add("blutter", "high", "suspected", "MSTG-CRYPTO-2", "cbc", "libapp.so", "x", "pakai GCM", impact="y")
+    S.add("libapp-strings", "high", "suspected", "MSTG-CRYPTO-2", "cbc", "libapp.so", "x", "pakai GCM", impact="y")
     assert build("s", {"is_flutter": True, "target_sdk": 36}, {}, S)["summary"]["score"] == HIGH_SOFT_CAP, "suspected-high must soft-cap at 85"
 
     # P1: atribut ABSEN tak boleh jadi centang hijau palsu (default platform diperhitungkan)

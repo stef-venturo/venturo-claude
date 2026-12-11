@@ -23,7 +23,6 @@ di laporan, bukan error.
 |---|---|---|
 | Scan APK statik | wajib | Python 3.9+ dengan `androguard==4.1.4`, `lxml`, `loguru` |
 | Secret di APK + scan source | opsional | `gitleaks` (biner) + `git` |
-| `--full` (bongkar kode Dart) | tambahan, hanya kalau diminta | Blutter, lihat bagian Blutter di bawah |
 
 Cek kondisi mesinmu, mirip `flutter doctor`:
 
@@ -34,10 +33,7 @@ Cek kondisi mesinmu, mirip `flutter doctor`:
 ```
 [✓] scan APK statik  (wajib)
 [✓] secret di APK + scan kebocoran source/riwayat git  (opsional)
-[!] --full: daftar endpoint lengkap + kepastian obfuscation  (tambahan)
-    BLUTTER_WORK=/home/kamu/.venturo/blutter-work kurang: venv/bin/python, blutter/blutter.py
-    cara: bash .../scripts/setup-blutter.sh  (tanpa sudo; paket sistem yang kurang dicetak perintahnya)
-2 dari 3 kemampuan aktif.
+2 dari 2 kemampuan aktif.
 ```
 
 Exit 1 hanya kalau yang wajib kurang.
@@ -52,53 +48,21 @@ gitleaks dicari otomatis di `PATH`; set `FLUTTERSCAN_GITLEAKS` hanya kalau letak
 
 Windows: jalankan di WSL (Ubuntu), lalu ikuti langkah Linux.
 
-### Blutter (tambahan, untuk `--full`)
+Semua jalan di mana saja Python jalan (Linux, macOS, Windows lewat WSL). Kode Dart dibaca
+dari string mentah `libapp.so`, jadi APK harus build Flutter **rilis**.
 
-Scan biasa tidak memakai Blutter. Diuji pada 7 APK nyata (5 app riset + 2 app lab):
-skor dan temuan high/medium/low **sama** dengan atau tanpa Blutter, termasuk app yang
-tidak di-obfuscate (tetap ketahuan dari string `libapp.so`). Blutter hanya menambah dua
-hal: **daftar endpoint lebih lengkap** (di 5 dari 7 app, sampai 4x lipat; berguna untuk
-audit backend) dan **kepastian obfuscation** (tanpa Blutter, app yang sudah di-obfuscate
-cuma "tidak dapat dipastikan"). Pakai kalau butuh dua hal itu. Hanya berlaku untuk APK
-Flutter **rilis** (ada `libapp.so`).
+### Kenapa tidak ada mode "lengkap" (Blutter) lagi
 
-Pasang dengan satu perintah (tanpa sudo, aman diulang):
+Sampai 11 Des 2026 ada `--full` yang membongkar kode Dart dengan Blutter. Dicopot karena:
+di 24 APK uji tidak ada satu pun temuan high/medium/low yang berubah karena Blutter, sementara
+Blutter bisa memakan lebih dari 12 GB RAM di app besar, praktis hanya jalan di Linux, harus
+di-compile per versi Dart, dan menjalankan fork pihak ketiga. Yang hilang hanya kepastian
+"kode di-obfuscate" (sekarang "kemungkinan" / "tak dapat dipastikan"). Flag lama `--full`,
+`-b`, `--force-blutter` keluar dengan pesan jelas.
 
-```bash
-bash scripts/setup-blutter.sh
-```
-
-Script ini memasang semuanya di `BLUTTER_WORK` (default `~/.venturo/blutter-work`):
-
-```
-$BLUTTER_WORK/
-  blutter/           kode Blutter (fork, commit dikunci)
-  venv/              python venv: pyelftools, requests
-  capstone-prefix/   hanya kalau capstone sistem < 5 (mis. Ubuntu 24.04), dibangun dari source
-```
-
-Paket sistem yang kurang (cmake, ninja, pkg-config, ICU, gcc >= 13, unzip) tidak dipasang
-otomatis; script mencetak perintah pasangnya untuk distro kamu (apt/dnf/pacman/brew).
-
-**Kenapa fork, bukan `worawit/blutter`.** Upstream belum me-merge dukungan Dart 3.13
-(PR #229) dan perbaikan include capstone, sehingga app Flutter baru gagal dibongkar. Fork
-`stef-venturo/blutter` = upstream + dua perbaikan itu, dan script mengunci ke satu commit
-yang sudah diuji (`BLUTTER_REF`). Kalau upstream sudah merge, ganti `BLUTTER_REPO` dan
-`BLUTTER_REF` ke upstream.
-
-| OS | Status |
-|---|---|
-| Fedora | teruji dari nol |
-| Ubuntu 24.04+ / Debian 13+ / WSL | jalur capstone-dari-source teruji di Fedora; distro itu sendiri belum |
-| Ubuntu 22.04 | tidak bisa: gcc 11, Blutter butuh gcc >= 13 |
-| macOS | belum diuji; anggap belum didukung |
-
-**Singkatnya: mode lengkap (`--full`) praktis hanya Linux** (di Windows lewat WSL). Mode
-cepat (tanpa Blutter) jalan di mana saja Python jalan, dan skor serta temuannya sama; yang
-hilang cuma daftar endpoint lengkap dan kepastian obfuscation.
-
-`--full` pertama untuk tiap versi Dart mengunduh dan membangun Dart SDK (butuh internet; di laptop pengembang ~3 menit, folder total ~450 MB).
-Hasil bongkaran di-cache per hash APK, jadi APK yang sama tidak dibongkar dua kali.
+Laporan juga tidak lagi memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
+daftar jalur dari APK tidak bisa diandalkan, dan laporan yang beredar tidak boleh jadi
+peta untuk penyerang.
 
 ## Pakai
 
@@ -126,8 +90,8 @@ Langsung dari terminal, tanpa Claude:
 - `skills/flutterscan/SKILL.md`: instruksi untuk Claude.
 - `scripts/`: mesin scan **statik**. `cli.py` (pintu masuk), `facts.py` (ambil fakta dari
   APK), `rules.py` (fakta jadi temuan), `findings.py` (temuan + skor), `flutterscan.py`
-  (rakit laporan), `render.py` (HTML), `list_endpoints.py`, `source_scan.py` (scan repo),
-  `blutter-apk.sh`, `setup-blutter.sh`. Cek mandiri: `"$FLUTTERSCAN_PY" scripts/cli.py --selfcheck`.
+  (rakit laporan), `render.py` (HTML), `source_scan.py` (scan repo). Cek mandiri:
+  `"$FLUTTERSCAN_PY" scripts/cli.py --selfcheck`.
 
 Kode di sini milik plugin sendiri. Asalnya diambil dari riset flutterscan (commit
 `0837025`, 2026-12-09), lalu bagian dinamis, capture HTTPS, dan lapisan AI dibuang dan

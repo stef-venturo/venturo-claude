@@ -1,7 +1,7 @@
 {
   "name": "venturo-flutterscan",
-  "version": "0.1.0",
-  "description": "Scan keamanan APK Flutter yang deterministik (tanpa AI) - temuan OWASP MASVS/MSTG + skor dari manifest, config jaringan, secret, dan kode Dart (Blutter opsional), plus scan kebocoran secret di source dan riwayat git tanpa pernah membaca nilai secret. Hasil JSON dibaca Claude untuk diarahkan ke perbaikan di source.",
+  "version": "0.2.0",
+  "description": "Scan keamanan APK Flutter yang deterministik (tanpa AI) - temuan OWASP MASVS/MSTG + skor dari manifest, config jaringan, secret, dan string kode Dart (tanpa decompile), plus scan kebocoran secret di source dan riwayat git tanpa pernah membaca nilai secret. Hasil JSON dibaca Claude untuk diarahkan ke perbaikan di source.",
   "author": {
     "name": "Venturo",
     "email": "dev@venturo.id"

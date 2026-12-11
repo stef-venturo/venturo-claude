@@ -2,9 +2,7 @@
 """flutterscan — satu CLI: interaktif (tanpa argumen) / parametrik (untuk CI/CD).
 
   flutterscan                      # wizard tanya-jawab
-  flutterscan app.apk              # cepat, non-interaktif
-  flutterscan app.apk --full       # + Blutter (RE) otomatis
-  flutterscan app.apk -b out_dir   # pakai output Blutter yang sudah ada
+  flutterscan app.apk              # non-interaktif
   flutterscan app.apk --fail-under 70   # CI: exit 1 bila skor < 70
   flutterscan --source ~/proj/app  # scan kebocoran secret dari repo (riwayat git + file)
   flutterscan --selfcheck
@@ -15,7 +13,6 @@ Pesan status ke stderr; stdout hanya berisi hasil (ringkasan, atau JSON/HTML dgn
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -32,8 +29,9 @@ import render as rnd         # noqa: E402  (renderer)
 VERSION = "0.2"
 # gitleaks: env eksplisit menang, selain itu cari di PATH (instalasi normal brew/distro)
 GITLEAKS = Path(os.environ.get("FLUTTERSCAN_GITLEAKS") or shutil.which("gitleaks") or "gitleaks")
-BLUTTER_WORK = Path(os.environ.get("BLUTTER_WORK", Path.home() / ".venturo" / "blutter-work"))
-BLUTTER_TIMEOUT = int(os.environ.get("FLUTTERSCAN_BLUTTER_TIMEOUT", "900"))  # detik; anti-hang
+# Mode lengkap (Blutter) dicopot 11 Des 2026: di 24 APK uji tak mengubah satu pun temuan
+# high/medium/low, tapi bisa memakan >12 GB RAM dan menjalankan fork pihak ketiga.
+REMOVED_FLAGS = ("-f", "--full", "-b", "--blutter-out", "--force-blutter")
 
 
 def status(msg: str) -> None:
@@ -43,12 +41,10 @@ def status(msg: str) -> None:
 EPILOG = """\
 contoh:
   flutterscan                              wizard interaktif (pilih APK dari daftar/menu)
-  flutterscan app.apk                      scan cepat (file di folder ini)
+  flutterscan app.apk                      scan (file di folder ini)
   flutterscan ~/proj/build/app.apk         APK di folder lain — kasih path saja
   flutterscan "/path/with spaces/app.apk"  path berspasi → pakai tanda kutip
   flutterscan ./folder/                    folder berisi APK (dipilih bila cuma satu)
-  flutterscan app.apk --full               + Blutter (RE): kripto/endpoint/obfuscation
-  flutterscan app.apk -b out_app           pakai output Blutter yang sudah ada
   flutterscan app.apk --format json --stdout | jq .summary.score   # untuk CI/integrasi
   flutterscan app.apk --fail-under 70 --quiet                      # gate CI (exit 1 bila kurang)
 
@@ -75,8 +71,8 @@ def find_apks(root: Path, depth: int = 2) -> list[Path]:
 
 
 def detect_apk(apk: Path) -> dict:
-    """flutter = ada libflutter.so; re_able = ada libapp.so (AOT rilis; Blutter hanya jalan di sini).
-    Build Flutter DEBUG punya libflutter.so tanpa libapp.so → flutter tapi tak bisa di-RE."""
+    """flutter = ada libflutter.so; re_able = ada libapp.so (AOT rilis, kode Dart terbaca).
+    Build Flutter DEBUG punya libflutter.so tanpa libapp.so → flutter tapi kode Dart tak terbaca."""
     names = set()
     try:
         with zipfile.ZipFile(apk) as z:
@@ -84,56 +80,6 @@ def detect_apk(apk: Path) -> dict:
     except (OSError, zipfile.BadZipFile):
         pass
     return {"flutter": "libflutter.so" in names, "re_able": "libapp.so" in names}
-
-
-def _sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def ensure_blutter(apk: Path, force: bool, quiet: bool) -> Path | None:
-    """Blutter (via blutter-apk.sh) → direktori output. Cache dikunci ke HASH ISI APK:
-    APK identik → pakai ulang; APK berubah (update) → bongkar ulang otomatis. None bila gagal."""
-    base = apk.stem.replace(" ", "_")
-    out = BLUTTER_WORK / f"out_{base}"
-    digest = _sha256(apk)[:16]
-    marker = out / ".apk_sha256"
-    same_apk = (out / "pp.txt").exists() and marker.exists() and marker.read_text().strip() == digest
-    if same_apk and not force:
-        if not quiet:
-            status(f"  Blutter: APK identik dengan hasil sebelumnya → pakai ulang ({out})")
-        return out
-    script = HERE / "blutter-apk.sh"
-    if not script.exists():
-        print(f"  ! blutter-apk.sh tak ada di {HERE}", file=sys.stderr)
-        return None
-    if out.exists():
-        if not quiet:
-            why = "dipaksa (--force-blutter)" if force else \
-                  ("APK berubah sejak terakhir" if marker.exists() else "hasil lama tanpa penanda hash")
-            status(f"  Blutter: {why} → bongkar ulang (buang hasil lama)")
-        shutil.rmtree(out, ignore_errors=True)
-    elif not quiet:
-        status("  Blutter: membongkar APK (bisa beberapa menit)…")
-    try:
-        r = subprocess.run([str(script), str(apk), str(out)],
-                           stdout=(subprocess.DEVNULL if quiet else sys.stderr),
-                           env={**os.environ, "FLUTTERSCAN_INTERNAL": "1"},
-                           timeout=BLUTTER_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        print(f"  ! Blutter melewati batas waktu {BLUTTER_TIMEOUT}s (libapp.so mungkin rusak) → dilewati", file=sys.stderr)
-        shutil.rmtree(out, ignore_errors=True)
-        return None
-    if r.returncode == 0 and (out / "pp.txt").exists():
-        try:
-            marker.write_text(digest)
-        except OSError:
-            pass
-        return out
-    return None
 
 
 def gitleaks_status(requested: bool, binary_exists: bool) -> dict:
@@ -146,18 +92,9 @@ def gitleaks_status(requested: bool, binary_exists: bool) -> dict:
     return {"requested": True, "ran": True, "reason": None}
 
 
-def run_scan(apk: Path, blutter_out: Path | None, use_gitleaks: bool, quiet: bool) -> dict:
+def run_scan(apk: Path, use_gitleaks: bool, quiet: bool) -> dict:
     facts = fscan.apk_facts(str(apk))
-    re_facts = fscan.mine_blutter(str(blutter_out)) if blutter_out else {}
-    # Fallback deterministik: Blutter gagal/skip (mis. versi Dart belum didukung) atau tak
-    # hasilkan sinyal teks → ambil dari string mentah libapp.so. Tool tetap dapat
-    # endpoint/host/pinning/crypto-lib tanpa gantung Blutter (version-proof).
-    if not re_facts.get("hosts") and not re_facts.get("endpoints"):
-        sf = fscan.mine_strings(str(apk))
-        if sf:
-            re_facts = {**sf, **re_facts}   # fakta Blutter (bila ada) menang utk key terisi
-            if not quiet and sf.get("re_source") == "strings":
-                status("  RE: Blutter tak tersedia → fallback string libapp.so (endpoint/host/pinning tetap jalan)")
+    re_facts = fscan.mine_strings(str(apk))   # {} bila tak ada libapp.so (build debug / native)
     secrets = []
     gl_status = gitleaks_status(bool(use_gitleaks), GITLEAKS.is_file())
     if gl_status["ran"]:
@@ -232,25 +169,6 @@ def _check_python() -> tuple[bool, str, str]:
     return True, f"Python {py}, androguard {md.version('androguard')}, lxml, loguru", ""
 
 
-def _check_blutter() -> tuple[bool, str, str]:
-    need = [BLUTTER_WORK / "venv/bin/python", BLUTTER_WORK / "blutter/blutter.py"]
-    missing = [str(p.relative_to(BLUTTER_WORK)) for p in need if not p.exists()]
-    if need[0].exists() and subprocess.run([str(need[0]), "-c", "import elftools, requests"],
-                                           capture_output=True).returncode != 0:
-        missing.append("pyelftools/requests di venv (install setengah jadi)")
-    local_cap = any((BLUTTER_WORK / d).is_dir() for d in ("capstone-prefix/lib64", "capstone-prefix/lib"))
-    sys_cap = subprocess.run(["pkg-config", "--atleast-version=5", "capstone"],
-                             capture_output=True).returncode == 0 if shutil.which("pkg-config") else False
-    if not (local_cap or sys_cap):
-        missing.append("capstone >= 5")
-    if not shutil.which("unzip"):
-        missing.append("unzip (perintah sistem)")
-    if missing:
-        return False, f"BLUTTER_WORK={BLUTTER_WORK} kurang: {', '.join(missing)}", \
-            f"bash {HERE / 'setup-blutter.sh'}  (tanpa sudo; paket sistem yang kurang dicetak perintahnya)"
-    return True, f"BLUTTER_WORK={BLUTTER_WORK}", ""
-
-
 def doctor() -> int:
     """Seperti `flutter doctor`: cek tool, tampilkan kemampuan yang terbuka. Exit 1 hanya
     kalau yang WAJIB kurang; tool opsional yang absen cuma menutup kemampuan terkait."""
@@ -262,8 +180,6 @@ def doctor() -> int:
           f"gitleaks {_tool_version([str(GITLEAKS), 'version'])}, git" if gl_ok
           else "gitleaks tidak ditemukan", "" if gl_ok else
           "pasang gitleaks (brew/paket distro/rilis GitHub); dicari di PATH atau FLUTTERSCAN_GITLEAKS")),
-        ("tambahan", "--full: daftar endpoint lengkap + kepastian obfuscation",
-         _check_blutter()),
     ]
     print("\nflutterscan doctor")
     for level, unlocks, (ok, detail, hint) in checks:
@@ -329,24 +245,14 @@ def wizard() -> int:
         print("  (batal)")
         return 1
     d = detect_apk(apk)
-    kind = ("app Flutter rilis (libapp.so — bisa RE)" if d["re_able"]
-            else "app Flutter DEBUG (libflutter.so, tanpa libapp.so — tak bisa RE)" if d["flutter"]
+    kind = ("app Flutter rilis (libapp.so, kode Dart terbaca)" if d["re_able"]
+            else "app Flutter DEBUG (tanpa libapp.so, kode Dart tak terbaca)" if d["flutter"]
             else "BUKAN Flutter (native)")
     print(f"  Terdeteksi: {kind}")
-    blutter_out = None
-    if d["re_able"]:
-        mode = ask("Mode scan — [1] lengkap (Blutter RE, lebih lama) / [2] cepat", "1")
-        if mode == "1":
-            print("  Menjalankan Blutter (bisa beberapa menit)…")
-            blutter_out = ensure_blutter(apk, force=False, quiet=False)
-            if blutter_out is None:
-                print("  ! Blutter gagal — lanjut mode cepat.")
-    else:
-        print("  -> mode cepat (Blutter butuh libapp.so / build rilis).")
     use_gl = ask("Scan secret dgn gitleaks?", "y").lower().startswith("y")
     out_dir = Path(ask("Folder output", str(apk.parent))).expanduser()
     print("\nMemindai…")
-    report = run_scan(apk, blutter_out, use_gl, quiet=False)
+    report = run_scan(apk, use_gl, quiet=False)
     paths = write_outputs(report, apk, out_dir, "both")
     print_summary(report, paths)
     if ask("Buka laporan di browser?", "n").lower().startswith("y"):
@@ -406,9 +312,6 @@ def main() -> int:
     ap.add_argument("apk", nargs="?", metavar="APK|FOLDER",
                     help="path APK (relatif/absolut, folder mana pun), atau folder berisi APK; "
                          "kosong = mode interaktif")
-    ap.add_argument("-f", "--full", action="store_true", help="jalankan Blutter (RE) otomatis — kripto/endpoint/obfuscation")
-    ap.add_argument("-b", "--blutter-out", metavar="DIR", help="pakai direktori output Blutter yang sudah ada")
-    ap.add_argument("--force-blutter", action="store_true", help="paksa Blutter ulang walau hasil ada")
     ap.add_argument("--no-gitleaks", action="store_true", help="lewati scan secret gitleaks")
     ap.add_argument("-o", "--out-dir", metavar="DIR", help="folder output (default: folder APK)")
     ap.add_argument("--format", choices=["both", "json", "html"], default="both", help="output yang ditulis (default: both)")
@@ -421,13 +324,16 @@ def main() -> int:
                     help="scan kebocoran dari repo Flutter (gitleaks --redact riwayat+file, file kredensial ter-commit)")
     ap.add_argument("--selfcheck", action="store_true", help="tes aturan classifier + renderer, tanpa APK")
     ap.add_argument("-V", "--version", action="version", version=f"flutterscan {VERSION}")
+    old = [x for x in sys.argv[1:] if x.split("=", 1)[0] in REMOVED_FLAGS]
+    if old:   # jangan gagal dgn "unrecognized arguments" yang membingungkan
+        print(f"{old[0]}: mode lengkap (Blutter) sudah dihapus. Jalankan tanpa flag itu; "
+              "scan biasa sudah mencakup semua temuan keamanan.", file=sys.stderr)
+        return 2
     a = ap.parse_args()
 
     if a.selfcheck:
         fscan._selfcheck()
         rnd._selfcheck()
-        import list_endpoints as le
-        le._selfcheck()
         # gitleaks_status JUJUR: diminta tapi biner absen → ran=False (bukan "0 secret = aman")
         assert gitleaks_status(True, False)["ran"] is False, "gitleaks absen harus ran=False"
         assert gitleaks_status(True, False)["reason"], "alasan skip harus ada"
@@ -465,28 +371,8 @@ def main() -> int:
         print(f"APK tak ditemukan: {apk}  (cek path; folder lain pun boleh asal path benar)", file=sys.stderr)
         return 2
 
-    blutter_out = Path(a.blutter_out).expanduser() if a.blutter_out else None
-    if blutter_out and not blutter_out.is_dir():
-        print(f"blutter-out bukan direktori: {blutter_out}", file=sys.stderr)
-        return 2
-    if a.full and not blutter_out:
-        if not detect_apk(apk)["re_able"]:
-            if not a.quiet:
-                status("  (tak ada libapp.so — --full dilewati; butuh build Flutter rilis)")
-        else:
-            blutter_out = ensure_blutter(apk, a.force_blutter, a.quiet)
-            if blutter_out is None and not a.quiet:
-                status("  (Blutter gagal — lanjut tanpa RE)")
+    report = run_scan(apk, not a.no_gitleaks, a.quiet)
 
-    report = run_scan(apk, blutter_out, not a.no_gitleaks, a.quiet)
-
-    # peta endpoint statis → tabel di laporan
-    try:
-        import list_endpoints as le
-        ep = report.get("endpoints") or {}
-        report.setdefault("endpoints", {})["map"] = le.map_for_report(ep.get("paths"), ep.get("hosts"))
-    except Exception as e:  # noqa: BLE001 — peta gagal jangan gagalkan laporan
-        print(f"  ! peta endpoint gagal: {e}", file=sys.stderr)
 
     if a.stdout:  # pipeline: hasil ke stdout, ringkasan ke stderr
         fmt = a.format if a.format in ("json", "html") else "json"

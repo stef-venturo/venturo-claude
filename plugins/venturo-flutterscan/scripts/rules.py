@@ -115,8 +115,7 @@ def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
 
 def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -> None:
     A = "androguard"
-    # RE penuh (Blutter) vs fallback string libapp.so: label harus jujur soal mana yang jalan
-    B = "libapp-strings" if re_facts.get("re_source") == "strings" else "blutter"
+    B = "libapp-strings"   # sumber temuan kode Dart: string mentah libapp.so
     ct_attr = facts.get("cleartext_attr")   # "true"/"false"/None(absen)
     tsdk = facts.get("target_sdk") or 0
     # Cleartext diblokir platform bila usesCleartextTraffic=false ATAU targetSdk>=28 (default),
@@ -387,43 +386,25 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                       "Bukan low: kalau ternyata rahasia sungguhan, siapa pun yang punya APK bisa mengambilnya."),
               impact="Kalau nilai yang tertangkap memang rahasia, siapa pun yang membongkar APK bisa memakainya untuk mengakses layanan terkait atas nama aplikasi.",
               detail=det, highlight=[rule, fname])
-    # dari Blutter (RE)
-    if re_facts.get("obfuscated"):
-        pct = round(re_facts.get("obf_ratio", 0) * 100)
-        F.add(B, "info", "confirmed", "MSTG-RESILIENCE-2", "Kode Dart di-obfuscate (anti-RE)",
-              "libapp.so (snapshot AOT)", f"~{pct}% simbol library kosong/diacak di output Blutter",
-              "Pertahankan obfuscation pada rilis; tidak perlu tindakan.", tags=["resilience"], positive=True,
-              why="Pertahanan yang baik: nama fungsi/library teracak → mempersulit reverse engineering & analisis dependensi dari biner.",
-              detail="Dart --obfuscate membuang nama library/package dari snapshot, jadi:\n"
-                     "  - peta dependensi + versi TIDAK bisa dipulihkan (cek CVE per-package mustahil dari biner)\n"
-                     "  - nama fungsi/kelas teracak, mempersulit reverse engineering\n\nContoh header asm:\n"
-                     + "\n".join(f"  {s}" for s in re_facts.get("obf_samples", [])),
-              highlight=["// lib: ,"])
-    elif re_facts.get("obfuscated") is False:
-        pct = round((1 - re_facts.get("obf_ratio", 0)) * 100)
-        F.add(B, "low", "confirmed", "MSTG-RESILIENCE-2", NOT_OBF_TITLE,
-              "libapp.so (snapshot AOT)", f"~{pct}% nama library Dart terbaca di output Blutter",
+    # obfuscation dari jumlah nama paket Dart yang terbaca. Tool TIDAK boleh diam soal ini
+    # (diam = menyesatkan: kebaca seolah "tak dicek").
+    rp = re_facts.get("readable_dart_pkgs", 0)
+    if rp >= 20:
+        F.add(A, "low", "confirmed", "MSTG-RESILIENCE-2", NOT_OBF_TITLE,
+              "libapp.so (string)", f"{rp} path package:*.dart terbaca jelas",
               NOT_OBF_FIX, tags=["resilience"], why=NOT_OBF_WHY)
-    elif "obfuscated" not in re_facts:
-        # Blutter tak jalan (fallback string) → nilai obfuscation dari nama paket yg terbaca,
-        # supaya tool TIDAK diam soal ini (diam = menyesatkan: kebaca seolah "tak dicek").
-        rp = re_facts.get("readable_dart_pkgs", 0)
-        if rp >= 20:
-            F.add(A, "low", "confirmed", "MSTG-RESILIENCE-2", NOT_OBF_TITLE,
-                  "libapp.so (string)", f"{rp} path package:*.dart terbaca jelas",
-                  NOT_OBF_FIX, tags=["resilience"], why=NOT_OBF_WHY)
-        elif rp == 0:
-            F.add(A, "info", "confirmed", "MSTG-RESILIENCE-2",
-                  "Kode Dart kemungkinan di-obfuscate (nama paket tak terbaca)",
-                  "libapp.so (string)", "0 path package:*.dart terbaca",
-                  "Pertahankan bila disengaja.", tags=["resilience"], positive=True,
-                  why="Nama paket Dart tak muncul di string → indikasi --obfuscate (perlu konfirmasi; RE penuh tak tersedia).")
-        else:
-            F.add(A, "info", "needs-dynamic", "MSTG-RESILIENCE-2",
-                  "Status obfuscation Dart tak dapat dipastikan (RE penuh tak tersedia)",
-                  "libapp.so", f"hanya {rp} path package:*.dart terbaca; Blutter gagal utk versi Dart ini",
-                  "Nilai manual / jalankan RE di lingkungan yang mendukung versi Dart-nya.", tags=["resilience"],
-                  why="Blutter tak bisa membongkar app ini & sinyal string ambigu → jangan diasumsikan aman maupun tidak.")
+    elif rp == 0:
+        F.add(A, "info", "confirmed", "MSTG-RESILIENCE-2",
+              "Kode Dart kemungkinan di-obfuscate (nama paket tak terbaca)",
+              "libapp.so (string)", "0 path package:*.dart terbaca",
+              "Pertahankan bila disengaja.", tags=["resilience"], positive=True,
+              why="Nama paket Dart tak muncul di string → indikasi --obfuscate (perlu konfirmasi dari konfigurasi build).")
+    else:
+        F.add(A, "info", "needs-dynamic", "MSTG-RESILIENCE-2",
+              "Status obfuscation Dart tak dapat dipastikan",
+              "libapp.so", f"hanya {rp} path package:*.dart terbaca (ambigu)",
+              "Pastikan di konfigurasi build rilis: `flutter build apk --obfuscate --split-debug-info=<folder>`.", tags=["resilience"],
+              why="Sinyal string ambigu → jangan diasumsikan aman maupun tidak.")
     if re_facts.get("aes_cbc") or re_facts.get("rsa_pkcs1"):
         # Token AES_CBC_PKCS7Padding / RSA_ECB_PKCS1Padding = nama enum cipher flutter_secure_storage
         # (default v9), BUKAN crypto buatan app. Dulu dicap high "AES/CBC tanpa MAC" -> alarm palsu
@@ -551,12 +532,13 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         hosts = re_facts.get("hosts", [])
         eps = re_facts.get("endpoints", [])
         F.add(B, "info", "confirmed", "MSTG-ARCH-2", "Seluruh daftar server & API bisa dibongkar dari APK",
-              "libapp.so", f"{len(eps)} endpoint, host: {', '.join(hosts[:3])}",
+              "libapp.so", f"{len(eps)} jalur API, host: {', '.join(hosts[:3])}",
               "Tegakkan otorisasi per-objek & per-role di server; jangan andalkan ketidaktahuan.", tags=["attack-surface"],
               why="Severity info: ini sifat semua app (kode bisa di-RE); jadi pengingat bahwa keamanan harus di server, bukan di 'rahasianya' alamat.",
               impact="Penyerang tahu persis semua alamat server dan jalur API yang dipakai app, jadi bisa langsung mencoba menyerang/menyalahgunakan server tanpa perlu menebak. Pertahanan HARUS di sisi server (otorisasi per-user), bukan mengandalkan alamat yang tersembunyi.",
-              detail="HOST:\n" + "\n".join(f"  {h}" for h in hosts) + "\n\nENDPOINT:\n"
-                     + "\n".join(f"  {e}" for e in eps),
+              # daftar jalur sengaja TIDAK ditampilkan: laporan bisa beredar, jadi jangan jadi peta serangan
+              detail="HOST:\n" + "\n".join(f"  {h}" for h in hosts)
+                     + f"\n\n{len(eps)} jalur API terbaca (daftarnya tidak ditampilkan di laporan).",
               highlight=hosts)
     if re_facts.get("sentry_setuser"):
         if re_facts.get("sentry_disabled"):  # peredam noise: DSN kosong = tak ada data terkirim
@@ -672,10 +654,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
              "Pinning di kode Dart menyulitkan MITM meski CA jahat terpasang. Verifikasi benar diterapkan (bukan sekadar dependensi).",
              ["network"])
     # Pinning TAK terdeteksi & app berkomunikasi ke jaringan → jangan DIAM; sampaikan sbg
-    # "perlu konfirmasi dinamis" (absennya deteksi BUKAN bukti tak ada pinning, apalagi bila RE gagal).
+    # "perlu konfirmasi dinamis" (absennya deteksi BUKAN bukti tak ada pinning).
     if not nsc.get("pinning") and not re_facts.get("tls_pinning") and (re_facts.get("hosts") or re_facts.get("endpoints")):
-        re_note = " (RE penuh tak tersedia — deteksi terbatas ke string, bisa terlewat)" \
-            if re_facts.get("re_source") == "strings" else ""
+        re_note = " (deteksi dari string, pinning yang ditulis manual bisa terlewat)"
         trust_note = ("; ada setTrustedCertificatesBytes (bisa pinning, bisa sekadar menambah CA: "
                       "pastikan dinamis)") if re_facts.get("custom_trust") else ""
         F.add(A, "info", "needs-dynamic", "MSTG-NETWORK-4",
@@ -683,7 +664,7 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               "manifest/NSC + libapp.so", "tak ada <pin-set> NSC maupun pola pinning Dart" + re_note + trust_note,
               "Bila data sensitif, terapkan certificate pinning; pastikan status sebenarnya dengan uji MITM dinamis.",
               cwe="CWE-295", tags=["network"],
-              why="App berkomunikasi ke jaringan tapi tak ada tanda pinning statis. Absennya deteksi BUKAN bukti tak ada pinning (bisa terlewat, apalagi bila RE gagal) → perlu konfirmasi dinamis.",
+              why="App berkomunikasi ke jaringan tapi tak ada tanda pinning statis. Absennya deteksi BUKAN bukti tak ada pinning (pinning yang ditulis manual bisa terlewat) → perlu konfirmasi dinamis.",
               impact="Tanpa pinning, proxy/CA jahat yang terpasang di perangkat bisa menyadap HTTPS (MITM). Perlu dipastikan saat runtime.")
     if re_facts.get("secure_storage"):
         good("MSTG-STORAGE-1", "Penyimpanan aman tersedia (flutter_secure_storage)", "libapp.so (Dart)",

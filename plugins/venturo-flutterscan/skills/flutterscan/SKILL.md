@@ -47,24 +47,11 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
 
 - Sampaikan ke user kemampuan mana yang aktif dan mana yang tidak, beserta baris
   `cara:`-nya. **Jangan memasang apa pun sendiri tanpa izin.**
-- **Blutter (`--full`) = tambahan, bukan bagian scan biasa.** Jangan tanya soal Blutter
-  sebelum scan; scan biasa selalu tanpa `--full`. Pakai `--full` hanya kalau user
-  memintanya ("scan lengkap", "daftar endpoint lengkap", "pastikan obfuscation").
-  Alasannya terukur (7 APK nyata): skor dan temuan high/medium/low sama dengan atau
-  tanpa Blutter. Blutter cuma menambah **daftar endpoint lebih lengkap** dan **kepastian
-  obfuscation** untuk app yang sudah di-obfuscate. App yang TIDAK di-obfuscate tetap
-  ketahuan tanpa Blutter.
-- `--full` praktis **hanya Linux** (Windows lewat WSL); macOS belum diuji. Di OS lain, bilang
-  terus terang dan pakai mode cepat: skor dan temuannya sama.
-- Kalau user minta `--full` tapi doctor `[!]`: tawarkan
-  `bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup-blutter.sh"` (~30 detik + paket sistem; lalu
-  `--full` pertama per versi Dart membangun Dart SDK, beberapa menit, butuh internet,
-  ~450 MB). **Jalankan setup hanya kalau user setuju.** Kalau script mencetak paket
-  sistem yang kurang, tunjukkan perintahnya ke user (butuh sudo, user yang menjalankan),
-  jangan jalankan sudo sendiri.
-- Script itu sengaja meng-clone **fork** `stef-venturo/blutter` dengan commit terkunci,
-  bukan `worawit/blutter`: upstream belum me-merge dukungan Dart 3.13 (PR #229). Ini
-  keputusan pemelihara plugin, bukan tanda bahaya; jelaskan begitu kalau user bertanya.
+- **Tidak ada mode "lengkap" lagi.** Mode `--full` (Blutter) dicopot 11 Des 2026: tidak
+  mengubah satu pun temuan high/medium/low di 24 APK uji, tapi bisa memakan >12 GB RAM.
+  Kalau user minta "scan lengkap" atau "daftar endpoint lengkap", jelaskan bahwa scan biasa
+  sudah mencakup semua temuan keamanan, dan daftar jalur API sengaja tidak ditampilkan
+  (lihat Langkah 3). Jangan menawarkan memasang Blutter.
 - Windows: semuanya dijalankan di WSL.
 
 ## Tingkat scan (degrade)
@@ -73,7 +60,7 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
 |---|---|---|
 | Scan APK statik | python + androguard (wajib) | berhenti, beri baris `cara:` dari doctor |
 | Secret di APK | gitleaks | dilewati; `scan_meta.gitleaks.ran=false` + alasannya. **Bukan berarti bersih** |
-| `--full` (kode Dart) | Blutter (tambahan, hanya kalau diminta) | scan biasa: endpoint/pinning/obfuscation dari string `libapp.so` |
+| Kode Dart | `libapp.so` di APK (build rilis) | build debug: temuan kode Dart (kripto, pinning, host, obfuscation) dilewati, laporan memberi tahu |
 | Scan source | gitleaks + git + repo | lewati bagian source |
 
 Selalu sebutkan di laporan tingkat mana yang **jalan** dan mana yang **dilewati**.
@@ -83,12 +70,10 @@ Selalu sebutkan di laporan tingkat mana yang **jalan** dan mana yang **dilewati*
 ```bash
 OUT="${TMPDIR:-/tmp}/flutterscan"
 "$PY" "${CLAUDE_PLUGIN_ROOT}/scripts/cli.py" "<path.apk>" -o "$OUT" --format json
-# --full hanya kalau user minta (lihat Langkah 0); bisa beberapa menit, maks 15 menit
 ```
 
-Tingkat yang jalan tercatat di JSON: `scan.static_tools` berisi `blutter` (RE penuh)
-atau `libapp-strings` (Blutter tidak ada, cuma string mentah `libapp.so`), dan
-`scan_meta.gitleaks` menyatakan gitleaks jalan atau dilewati beserta alasannya. Field
+Tingkat yang jalan tercatat di JSON: `scan.static_tools` berisi `libapp-strings` kalau
+kode Dart terbaca (tidak ada = build debug), dan `scan_meta.gitleaks` menyatakan gitleaks jalan atau dilewati beserta alasannya. Field
 `source` tiap temuan memakai label yang sama.
 
 Baca JSON versi ringkas dari path yang dicetak di baris `json :` (field `detail` berisi
@@ -97,7 +82,7 @@ output mentah yang panjang, buang):
 ```bash
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))
 [f.pop(k,None) for f in d["findings"] for k in ("detail","highlight")]
-d.pop("endpoints",None); print(json.dumps(d,ensure_ascii=False,indent=1))' "$OUT/findings-<nama-apk>.json"
+print(json.dumps(d,ensure_ascii=False,indent=1))' "$OUT/findings-<nama-apk>.json"
 ```
 
 Field penting per temuan: `severity`, `confidence` (`confirmed` / `suspected` /
@@ -141,20 +126,10 @@ Isi `source-<repo>.json`:
 
 ## Langkah 3: laporkan
 
-Baris pertama laporan **selalu** baris Mode, tebal, salah satu dari:
-
-> **Mode: cepat (tanpa Blutter).** Skor dan temuan keamanan lengkap. Yang tidak dicek:
-> kepastian obfuscation dan daftar endpoint lengkap.
-
-> **Mode: lengkap (dengan Blutter).** Obfuscation dipastikan, daftar endpoint lengkap.
-
-Di mode cepat, **wajib** tambahkan saran tebal **"Butuh itu? Ketik: scan lengkap"**
-tepat di bawah baris Mode kalau salah satu ini ada di JSON:
-- temuan obfuscation "tidak dapat dipastikan", atau
-- temuan endpoint/host terbaca (`MSTG-ARCH-2`) atau temuan lain yang urusan backend:
-  daftar endpoint di mode cepat bisa jauh kurang lengkap (di app nyata 40 vs 170).
-
-Kalau keduanya tidak ada, jangan tambahkan.
+`endpoints` di JSON hanya berisi `hosts` (server backend) dan `path_count` (jumlah jalur API
+yang terbaca). Daftar jalurnya **sengaja tidak ada**: jalur dari APK tidak bisa diandalkan, dan
+laporan yang beredar tidak boleh jadi peta untuk penyerang. Jangan mencoba merekonstruksi
+daftar jalur dari `libapp.so` sendiri. Untuk app sendiri, jalur API yang akurat ada di source.
 
 Kalau JSON punya `must_check` (app memakai Firebase Storage/Database atau Supabase), tulis
 blok **"Wajib dicek: aturan akses backend"** tepat setelahnya, sebelum ringkasan. Satu butir
@@ -182,7 +157,7 @@ TEMUAN    F001 high confirmed  MSTG-NETWORK-2
 
 - **Petakan ke source** kalau repo ada: manifest, `res/xml/network_security_config.xml`,
   `build.gradle`, `pubspec.yaml`.
-- **Lokasi dari kode Dart** (hasil Blutter/string `libapp.so`) belum tentu bisa
+- **Lokasi dari kode Dart** (string `libapp.so`) belum tentu bisa
   dipetakan ke baris source, apalagi kalau di-obfuscate. Katakan terus terang.
 - **Temuan yang urusan backend** (endpoint tanpa auth, server HTTP, API key tanpa
   restriksi): jangan coba perbaiki dari repo mobile. Susun **draft tiket** berisi bukti,

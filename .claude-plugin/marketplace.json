@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Claude Code plugin marketplace by Venturo - Professional development tools and automation utilities",
-    "version": "1.0.18",
+    "version": "1.0.19",
     "pluginRoot": "./plugins"
   },
   "plugins": [
@@ -263,8 +263,8 @@
     {
       "name": "venturo-flutterscan",
       "source": "./plugins/venturo-flutterscan",
-      "description": "Scan keamanan APK Flutter yang deterministik (tanpa AI) - temuan OWASP MASVS/MSTG + skor dari manifest, config jaringan, secret, dan kode Dart (Blutter opsional, degrade otomatis bila tidak ada), plus scan kebocoran secret di source dan riwayat git (gitleaks --redact) tanpa pernah membaca nilai secret. Skill flutterscan membaca hasil JSON lalu mengarahkan ke perbaikan di source; temuan backend jadi draft tiket. Opsional, tidak dipasang arsenal-setup.sh.",
-      "version": "0.1.0",
+      "description": "Scan keamanan APK Flutter yang deterministik (tanpa AI) - temuan OWASP MASVS/MSTG + skor dari manifest, config jaringan, secret, dan string kode Dart (tanpa decompile), plus scan kebocoran secret di source dan riwayat git (gitleaks --redact) tanpa pernah membaca nilai secret. Skill flutterscan membaca hasil JSON lalu mengarahkan ke perbaikan di source; temuan backend jadi draft tiket. Opsional, tidak dipasang arsenal-setup.sh.",
+      "version": "0.2.0",
       "author": {
         "name": "Venturo",
         "email": "dev@venturo.id"
