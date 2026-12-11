@@ -54,6 +54,8 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
   tanpa Blutter. Blutter cuma menambah **daftar endpoint lebih lengkap** dan **kepastian
   obfuscation** untuk app yang sudah di-obfuscate. App yang TIDAK di-obfuscate tetap
   ketahuan tanpa Blutter.
+- `--full` praktis **hanya Linux** (Windows lewat WSL); macOS belum diuji. Di OS lain, bilang
+  terus terang dan pakai mode cepat: skor dan temuannya sama.
 - Kalau user minta `--full` tapi doctor `[!]`: tawarkan
   `bash "${CLAUDE_PLUGIN_ROOT}/scripts/setup-blutter.sh"` (~30 detik + paket sistem; lalu
   `--full` pertama per versi Dart membangun Dart SDK, beberapa menit, butuh internet,

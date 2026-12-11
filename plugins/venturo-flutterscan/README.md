@@ -91,7 +91,11 @@ yang sudah diuji (`BLUTTER_REF`). Kalau upstream sudah merge, ganti `BLUTTER_REP
 | Fedora | teruji dari nol |
 | Ubuntu 24.04+ / Debian 13+ / WSL | jalur capstone-dari-source teruji di Fedora; distro itu sendiri belum |
 | Ubuntu 22.04 | tidak bisa: gcc 11, Blutter butuh gcc >= 13 |
-| macOS | belum diuji |
+| macOS | belum diuji; anggap belum didukung |
+
+**Singkatnya: mode lengkap (`--full`) praktis hanya Linux** (di Windows lewat WSL). Mode
+cepat (tanpa Blutter) jalan di mana saja Python jalan, dan skor serta temuannya sama; yang
+hilang cuma daftar endpoint lengkap dan kepastian obfuscation.
 
 `--full` pertama untuk tiap versi Dart mengunduh dan membangun Dart SDK (butuh internet; di laptop pengembang ~3 menit, folder total ~450 MB).
 Hasil bongkaran di-cache per hash APK, jadi APK yang sama tidak dibongkar dua kali.
