@@ -149,6 +149,7 @@ def apk_facts(apk_path: str) -> dict:
         "nsc": nsc,
         "deeplinks": deeplinks,
         "is_flutter": any("libflutter.so" in n for n in a.get_files()),
+        "android_plugins": android_plugins(a.get_all_dex()),
         "security_libs": detect_security_libs(
             {n.rsplit("/", 1)[-1] for n in a.get_files() if n.endswith(".so")}),
     }
@@ -241,6 +242,21 @@ _SEC_LIBS = (
     ("libtoolChecker.so", "RootBeer (deteksi root)",    "resilience"),
     ("libsqlcipher.so",   "SQLCipher (DB terenkripsi)", "storage"),
 )
+
+
+# GeneratedPluginRegistrant (dibuat Flutter) menulis literal "Error registering plugin <nama>, <kelas>"
+# per plugin Android. Literal string selamat dari R8 -> daftar plugin yang BENAR-BENAR punya
+# implementasi Android (plugin khusus desktop/web tidak ikut).
+_PLUGIN_REG_RX = re.compile(rb"Error registering plugin ([A-Za-z0-9_]+), ")
+WEBVIEW_PLUGINS = frozenset({"webview_flutter", "webview_flutter_android",
+                             "flutter_inappwebview", "flutter_inappwebview_android"})
+
+
+def android_plugins(dex_blobs) -> list[str] | None:
+    """Nama plugin Flutter berimplementasi Android dari DEX. None = registrant tak ditemukan
+    (tak bisa dipastikan), beda dari [] yang tak mungkin terjadi bila registrant ada."""
+    names = {m.decode() for blob in dex_blobs for m in _PLUGIN_REG_RX.findall(blob)}
+    return sorted(names) or None
 
 
 def detect_security_libs(so_names: set[str]) -> list[dict]:
@@ -444,8 +460,12 @@ def _facts_from_text(txt: str) -> dict:
         "loc_oneshot": "getCurrentPosition" in txt,
         # P2: TLS pinning level-Dart (dio/http/plugin) — memperbaiki false-negative "tak ada pinning"
         "tls_pinning": bool(re.search(
-            r"CertificatePinning|certificate_pinning|ssl_pinning|SslPinning|setTrustedCertificatesBytes"
+            r"CertificatePinning|certificate_pinning|ssl_pinning|SslPinning"
             r"|pinned[A-Za-z]*[Cc]ertificate|http_certificate_pinning", txt)),
+        # setTrustedCertificatesBytes SENDIRIAN bukan bukti pinning: dipakai juga utk MENAMBAH
+        # CA ke trust store default (FluffyChat: root Let's Encrypt utk Android lama). Pinning
+        # asli butuh SecurityContext(withTrustedRoots: false) -> argumen bool, tak terlihat di string.
+        "custom_trust": "setTrustedCertificatesBytes" in txt,
         "secure_storage": bool(re.search(r"FlutterSecureStorage|flutter_secure_storage", txt)),
         # SharedPreferences dipakai + ADA key bernama sensitif (token/password/…) →
         # indikasi data sensitif disimpan plaintext (bukan di secure storage).

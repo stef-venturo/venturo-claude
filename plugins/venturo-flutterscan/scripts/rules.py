@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from facts import LOOPBACK_HOSTS
+from facts import LOOPBACK_HOSTS, WEBVIEW_PLUGINS
 from findings import DANGEROUS, Findings
 
 # Dart tanpa --obfuscate: low (bukan info) supaya skor turun & masuk rencana perbaikan;
@@ -586,7 +586,11 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               impact="App bisa melacak posisi pengguna terus-menerus (bahkan saat tidak sedang dipakai) — risiko privasi dan boros baterai. Perlu dipastikan pelacakan berhenti saat fitur tidak aktif.",
               detail="\n".join(re_facts.get("raw_loc", [])) or "pola polling lokasi terdeteksi",
               highlight=["getPositionStream", "Timer.periodic", "WorkManager"])
-    if re_facts.get("webview"):  # P2: WebView
+    plugins = facts.get("android_plugins")
+    # String WebView di libapp.so juga muncul dari plugin desktop (desktop_webview_window) yang
+    # tak jalan di Android -> wajib ada plugin WebView ber-implementasi Android (bila daftar terbaca).
+    webview_on_android = plugins is None or bool(WEBVIEW_PLUGINS & set(plugins))
+    if re_facts.get("webview") and webview_on_android:  # P2: WebView
         js = re_facts.get("webview_js")
         sev = "medium" if js else "low"
         F.add(B, sev, "suspected", "MSTG-PLATFORM-2",
@@ -672,9 +676,11 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
     if not nsc.get("pinning") and not re_facts.get("tls_pinning") and (re_facts.get("hosts") or re_facts.get("endpoints")):
         re_note = " (RE penuh tak tersedia — deteksi terbatas ke string, bisa terlewat)" \
             if re_facts.get("re_source") == "strings" else ""
+        trust_note = ("; ada setTrustedCertificatesBytes (bisa pinning, bisa sekadar menambah CA: "
+                      "pastikan dinamis)") if re_facts.get("custom_trust") else ""
         F.add(A, "info", "needs-dynamic", "MSTG-NETWORK-4",
               "Certificate pinning TIDAK terdeteksi secara statis — konfirmasi dinamis",
-              "manifest/NSC + libapp.so", "tak ada <pin-set> NSC maupun pola pinning Dart" + re_note,
+              "manifest/NSC + libapp.so", "tak ada <pin-set> NSC maupun pola pinning Dart" + re_note + trust_note,
               "Bila data sensitif, terapkan certificate pinning; pastikan status sebenarnya dengan uji MITM dinamis.",
               cwe="CWE-295", tags=["network"],
               why="App berkomunikasi ke jaringan tapi tak ada tanda pinning statis. Absennya deteksi BUKAN bukti tak ada pinning (bisa terlewat, apalagi bila RE gagal) → perlu konfirmasi dinamis.",

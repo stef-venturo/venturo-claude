@@ -11,7 +11,7 @@ import json
 import re
 from datetime import datetime, timezone
 
-from facts import (_facts_from_text, _loc_stream, _nsc_cleartext_domains, apk_facts, detect_security_libs, mine_blutter, mine_strings,
+from facts import (_facts_from_text, android_plugins, _loc_stream, _nsc_cleartext_domains, apk_facts, detect_security_libs, mine_blutter, mine_strings,
                    parse_components, run_gitleaks, GitleaksSkipped, scan_backend_keys, scan_embedded_secrets)
 from findings import CONF_FACTOR, DANGEROUS, HIGH_FLOOR, HIGH_SOFT_CAP, SEV_PENALTY, Findings, compute_score
 from rules import NOT_OBF_TITLE, _backend_key_findings, apply_rules
@@ -189,6 +189,24 @@ def _selfcheck() -> None:
     assert {x["so"] for x in sl} == {"libts.so", "libsqlcipher.so"}, "security-lib filename match"
     assert any(x["cls"] == "resilience" for x in sl) and any(x["cls"] == "storage" for x in sl), "security-lib class split"
     assert detect_security_libs({"libfoo.so"}) == [], "no false security-lib match"
+    # plugin Android dari registrant DEX: WebView desktop-only tak boleh jadi temuan Android
+    reg = b"Error registering plugin webview_flutter_android, io.flutter.plugins.webviewflutter.X"
+    assert android_plugins([reg, b"junk"]) == ["webview_flutter_android"], "plugin registrant parse"
+    assert android_plugins([b"no registrant"]) is None, "no registrant -> unknown, not empty"
+    wv = {"re_source": "strings", "webview": True}
+    def _wv(fx):
+        Fw = Findings(); apply_rules(fx, wv, [], Fw)
+        return any("WebView" in x["title"] for x in Fw.items)
+    assert not _wv({"android_plugins": ["flutter_web_auth_2"]}), "webview w/o android webview plugin = silent"
+    assert _wv({"android_plugins": ["webview_flutter_android"]}), "android webview plugin -> finding"
+    assert _wv({}), "plugin list unknown -> keep Dart signal"
+    # setTrustedCertificatesBytes sendirian = tambah CA, bukan pinning (FluffyChat)
+    tf = _facts_from_text("setTrustedCertificatesBytes")
+    assert not tf["tls_pinning"] and tf["custom_trust"], "custom CA is not pinning"
+    assert _facts_from_text("enableCertificatePinning")["tls_pinning"], "named pinning still detected"
+    Fp = Findings(); apply_rules({}, {"re_source": "strings", "custom_trust": True, "hosts": ["a.b"]}, [], Fp)
+    assert not any(x["title"].startswith("Certificate pinning di level") for x in Fp.items), "no false pinning label"
+    assert any("setTrustedCertificatesBytes" in x["evidence"] for x in Fp.items), "custom trust noted for dynamic check"
     # gap#2: scan secret di string biner (AWS AKIA dkk) — gitleaks lewati .so
     es = scan_embedded_secrets("x " + "AKIA" + "TESTFAKEKEY00000" + " y ghp_" + "a" * 36 + " z")
     assert {s["type"] for s in es} == {"AWS access key", "GitHub token"}, "embedded-secret match"
