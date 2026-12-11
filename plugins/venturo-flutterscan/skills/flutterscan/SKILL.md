@@ -47,10 +47,8 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
 
 - Sampaikan ke user kemampuan mana yang aktif dan mana yang tidak, beserta baris
   `cara:`-nya. **Jangan memasang apa pun sendiri tanpa izin.**
-- **Hanya ada satu jenis scan, dan itu sudah lengkap.** Kalau user minta "scan lengkap",
-  jawab singkat bahwa scan tadi sudah mencakup semua pemeriksaan. Jangan membahas mode lain,
-  flag lama, nama tool internal, atau riwayat perubahan plugin: itu urusan pemelihara plugin,
-  bukan pengguna. Untuk "daftar endpoint lengkap", lihat Langkah 3.
+- Hanya ada satu jenis scan dan itu sudah mencakup semua pemeriksaan. Kalau user minta
+  "scan lengkap", jawab singkat begitu. Untuk "daftar endpoint lengkap", lihat Langkah 3.
 - Windows: semuanya dijalankan di WSL.
 
 ## Tingkat scan (degrade)

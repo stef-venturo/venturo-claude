@@ -29,9 +29,6 @@ import render as rnd         # noqa: E402  (renderer)
 VERSION = "0.2"
 # gitleaks: env eksplisit menang, selain itu cari di PATH (instalasi normal brew/distro)
 GITLEAKS = Path(os.environ.get("FLUTTERSCAN_GITLEAKS") or shutil.which("gitleaks") or "gitleaks")
-# Mode lengkap (Blutter) dicopot 11 Des 2026: di 24 APK uji tak mengubah satu pun temuan
-# high/medium/low, tapi bisa memakan >12 GB RAM dan menjalankan fork pihak ketiga.
-REMOVED_FLAGS = ("-f", "--full", "-b", "--blutter-out", "--force-blutter")
 
 
 def status(msg: str) -> None:
@@ -324,11 +321,6 @@ def main() -> int:
                     help="scan kebocoran dari repo Flutter (gitleaks --redact riwayat+file, file kredensial ter-commit)")
     ap.add_argument("--selfcheck", action="store_true", help="tes aturan classifier + renderer, tanpa APK")
     ap.add_argument("-V", "--version", action="version", version=f"flutterscan {VERSION}")
-    old = [x for x in sys.argv[1:] if x.split("=", 1)[0] in REMOVED_FLAGS]
-    if old:   # jangan gagal dgn "unrecognized arguments" yang membingungkan
-        print(f"{old[0]}: opsi ini sudah tidak ada. Jalankan tanpa opsi itu; "
-              "scan biasa sudah mencakup semua pemeriksaan.", file=sys.stderr)
-        return 2
     a = ap.parse_args()
 
     if a.selfcheck:

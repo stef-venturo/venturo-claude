@@ -46,23 +46,10 @@ python3 -m venv ~/.venturo/flutterscan-venv
 
 gitleaks dicari otomatis di `PATH`; set `FLUTTERSCAN_GITLEAKS` hanya kalau letaknya di luar PATH.
 
-Windows: jalankan di WSL (Ubuntu), lalu ikuti langkah Linux.
-
 Semua jalan di mana saja Python jalan (Linux, macOS, Windows lewat WSL). Kode Dart dibaca
 dari string mentah `libapp.so`, jadi APK harus build Flutter **rilis**.
 
-### Kenapa tidak ada mode "lengkap" (Blutter) lagi
-
-Sampai 11 Des 2026 ada `--full` yang membongkar kode Dart dengan Blutter. Dicopot karena:
-di 24 APK uji tidak ada satu pun temuan high/medium/low yang berubah karena Blutter, sementara
-Blutter bisa memakan lebih dari 12 GB RAM di app besar, praktis hanya jalan di Linux, harus
-di-compile per versi Dart, dan menjalankan fork pihak ketiga. Yang hilang hanya kepastian
-"kode di-obfuscate" (sekarang "kemungkinan" / "tak dapat dipastikan"). Flag lama `--full`,
-`-b`, `--force-blutter` keluar dengan pesan jelas.
-Kalau dulu sempat menjalankan `setup-blutter.sh`, folder `~/.venturo/blutter-work` (sekitar
-450 MB) tidak dipakai lagi dan boleh dihapus.
-
-Laporan juga tidak lagi memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
+Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
 daftar jalur dari APK tidak bisa diandalkan, dan laporan yang beredar tidak boleh jadi
 peta untuk penyerang.
 

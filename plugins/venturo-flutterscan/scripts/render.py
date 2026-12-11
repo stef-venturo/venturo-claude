@@ -561,7 +561,6 @@ def _selfcheck():
     assert '<div class="notice' not in out, "flutter release scan should have no notice banner"
     dbg = render({**data, "scan": {**data["scan"], "static_tools": ["androguard"]}})
     assert "Kode Dart tidak terbaca" in dbg, "no libapp.so must show an honest banner"
-    assert "--full" not in out + dbg + nat and "Blutter" not in out + dbg + nat, "mode lengkap sudah dicopot"
     # gitleaks diminta tapi tak jalan → banner jujur
     gln = render({**data, "scan_meta": {"gitleaks": {"requested": True, "ran": False, "reason": "biner absen"}}})
     assert "Scan secret TIDAK dijalankan" in gln, "gitleaks-not-run must surface in report"
