@@ -216,6 +216,13 @@ def _selfcheck() -> None:
     ft = _facts_from_text("http://deine-server-ip http://10.1.2.3:2283 http://localhost:1234 RSA/ECB/PKCS1Padding")
     assert ft["cleartext_urls"] == ["http://10.1.2.3:2283", "http://localhost:1234"], f"placeholder url: {ft['cleartext_urls']}"
     assert ft["rsa_pkcs1_java"] and not ft["rsa_pkcs1"], "java RSA form split from fss enum"
+    # Provider wajib-library (super_native_extensions) -> medium + alasan; provider app sendiri tetap high
+    sne = "com.superlist.super_native_extensions.DataProvider"
+    F3 = Findings(); apply_rules({**facts, "providers": [{"name": sne, "grant": True, "permission": None},
+                                                         {"name": "com.x.Own", "grant": True, "permission": None}]}, {}, [], F3)
+    pv = {x["location"]: x for x in F3.items if x["category"] == "MSTG-PLATFORM-2"}
+    assert pv[sne]["severity"] == "medium" and "berurutan" in pv[sne]["why"], "library provider: medium + why"
+    assert pv["com.x.Own"]["severity"] == "high", "app's own exported provider must stay high"
     assert "MSTG-CODE-1" in cats, "janus rule missing"
     assert any(x["severity"] == "high" for x in F.items), "no high finding"
     assert any(x.get("why") for x in F.items if x["severity"] == "high"), "high finding lacks 'why'"

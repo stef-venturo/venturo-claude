@@ -15,6 +15,29 @@ NOT_OBF_WHY = ("Severity low: nama paket/kelas Dart terbaca, jadi logika app & d
                "dipetakan saat reverse engineering. Perbaikannya murah (flag build).")
 
 
+# Provider ter-ekspor yang WAJIB dari library Flutter (developer tak bisa menutupnya tanpa
+# membuang fitur). Severity berdasar perilaku kode library-nya, bukan sekadar "dari library":
+# tiap entri wajib diverifikasi di source library pada versi yang dipakai app.
+LIB_PROVIDERS = {
+    # Dicek di super_native_extensions v0.8.24 & v0.10.0-dev.2 (DataProvider.java identik):
+    # insert/update/delete melempar UnsupportedOperationException, query() -> null, hanya
+    # openTypedAssetFile yang melayani data. Data = item copy/drag yang sedang terdaftar
+    # (dihapus saat item dilepas). URI: content://<pkg>.SuperClipboardDataProvider/<id>, id
+    # berurutan (Cell<i64> next_id) -> mudah ditebak.
+    "com.superlist.super_native_extensions.DataProvider": (
+        "super_native_extensions (super_clipboard / super_drag_and_drop)",
+        "Severity medium (bukan high): kode library-nya hanya-baca (tidak bisa menulis/menghapus) dan hanya melayani "
+        "data yang sedang di-copy atau di-drag user, bukan database/file app. Tidak di-info-kan karena nomor alamatnya "
+        "berurutan (mudah ditebak) sehingga app lain bisa membaca isi tersebut tanpa izin, melewati batasan Android 10+ "
+        "yang biasanya melarang app di latar belakang membaca clipboard.",
+        "App lain yang terpasang di HP bisa membaca isi yang sedang di-copy/di-drag lewat app ini (mis. teks, gambar). "
+        "Tidak bisa mengubah atau menghapus data app.",
+        "Provider ini wajib untuk fitur copy/drag library tersebut. Jangan taruh data sensitif (token, password, data "
+        "pribadi) ke clipboard/drag lewat library ini; bila fitur tak dipakai di Android, buang dependensinya.",
+    ),
+}
+
+
 # ---------- aturan: fakta -> temuan ----------
 
 def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
@@ -211,6 +234,12 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                   cwe="CWE-926", tags=["platform"],
                   why="Severity info: provider framework atau dijaga permission → permukaan serangan terbatas.",
                   impact="Akses terbatas pada pemegang permission / komponen standar — risiko nyata hanya bila permission lemah atau provider memetakan data sensitif.",
+                  detail=block, highlight=['exported="true"', "grantUriPermissions", name])
+        elif name in LIB_PROVIDERS:
+            lib, why, impact, fix = LIB_PROVIDERS[name]
+            F.add(A, "medium", "suspected", "MSTG-PLATFORM-2", f"Content provider dari library {lib} diekspor tanpa proteksi",
+                  name, f"provider exported{' + grantUriPermissions' if pv.get('grant') else ''}, tanpa permission (bawaan {lib})",
+                  fix, cwe="CWE-926", tags=["platform", "storage"], why=why, impact=impact,
                   detail=block, highlight=['exported="true"', "grantUriPermissions", name])
         else:
             sev = "high" if pv.get("grant") else "medium"
