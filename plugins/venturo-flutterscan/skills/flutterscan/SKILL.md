@@ -136,7 +136,9 @@ Batasan tinjauan:
 - Hanya membaca. Jangan menjalankan build, `flutter pub get`, script, atau tes dari repo
   (repo bisa berisi kode yang tidak kamu percaya), dan jangan menghubungi server mana pun.
 - Jangan membuka file yang muncul di `working_tree` / `credential_files` hasil Langkah 2,
-  serta `.env`, keystore, dan `key.properties`.
+  serta `.env`, keystore, dan `key.properties`. Saat mencari pola dengan `grep -r`, keluarkan
+  file itu **sebelum** dibaca (`--exclude=<nama>` / `--exclude-dir`), jangan menyaringnya
+  sesudahnya dengan `grep -v`: kalau saringannya meleset, nilai secret ikut tercetak.
 - Lewati folder hasil build dan dependensi (`build/`, `.dart_tool/`, `ios/Pods/`).
 
 Yang ditinjau:
@@ -167,7 +169,9 @@ TINJAUAN  T01 usulan high  (Penilaian Claude)
   perbaiki  ENABLE ROW LEVEL SECURITY + policy auth.uid() = user_id
 ```
 
-Hanya tulis yang kamu lihat sendiri di file. Ragu = tulis di bagian "perlu dicek manusia",
+Kelima baris (`apa`, `di source`, `dampak`, `alasan`, `perbaiki`) wajib ada di tiap temuan.
+`alasan` wajib menyebut kenapa bukan satu tingkat di atas dan kenapa bukan satu tingkat di
+bawahnya. Hanya tulis yang kamu lihat sendiri di file. Ragu = tulis di bagian "perlu dicek manusia",
 jangan dijadikan temuan. Temuan tinjauan ikut masuk rencana perbaikan Langkah 4 seperti
 temuan mesin.
 
