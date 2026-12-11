@@ -53,7 +53,8 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
 - Sampaikan ke user kemampuan mana yang aktif dan mana yang tidak, beserta baris
   `cara:`-nya. **Jangan memasang apa pun sendiri tanpa izin.**
 - Hanya ada satu jenis scan dan itu sudah mencakup semua pemeriksaan. Kalau user minta
-  "scan lengkap", jawab singkat begitu. Untuk "daftar endpoint lengkap", lihat Langkah 3.
+  "scan lengkap", jawab singkat begitu. Kalau user minta daftar endpoint, laporan hanya
+  memuat host + jumlah jalur; daftar yang akurat diambil dari source (Langkah 3).
 - Windows: semuanya dijalankan di WSL.
 
 ## Tingkat scan (degrade)

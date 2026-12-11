@@ -128,7 +128,7 @@ def apk_facts(apk_path: str) -> dict:
     deeplinks = comps["deeplinks"]
     return {
         "package": a.get_package(),
-        "version_name": a.get_androidversion_name(),
+        "version_name": _safe(a.get_androidversion_name),
         "min_sdk": int(a.get_min_sdk_version() or 0),
         "target_sdk": int(a.get_target_sdk_version() or 0),
         "permissions": sorted(a.get_permissions()),
@@ -149,6 +149,7 @@ def apk_facts(apk_path: str) -> dict:
         "nsc": nsc,
         "deeplinks": deeplinks,
         "is_flutter": any("libflutter.so" in n for n in a.get_files()),
+        "libapp_too_large": _libapp_too_large(apk_path),
         "android_plugins": android_plugins(a.get_all_dex()),
         "security_libs": detect_security_libs(
             {n.rsplit("/", 1)[-1] for n in a.get_files() if n.endswith(".so")}),
@@ -265,7 +266,8 @@ _JWT_RX = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_
 
 
 def _mask(s: str) -> str:
-    return s if len(s) <= 14 else f"{s[:10]}…{s[-4:]}"
+    # hanya awalan (jenis key / header JWT) + panjang; ekor nilai tak pernah ditampilkan
+    return f"{s[:10]}… ({len(s)} karakter)" if len(s) > 10 else "…"
 
 
 def _jwt_role(token: str) -> str | None:
@@ -329,7 +331,8 @@ def _facts_from_text(txt: str) -> dict:
     readable_dart_pkgs = len(set(re.findall(r'package:[a-z0-9_]+/[a-z0-9_/]+\.dart', txt)))
     return {
         "hosts": hosts[:20],
-        "endpoints": endpoints[:40],
+        "endpoints": endpoints[:40],          # dipakai di dalam (sensitivitas), tak pernah ditampilkan
+        "endpoint_count": len(endpoints),     # jumlah sebenarnya (daftar di atas dipotong 40)
         "readable_dart_pkgs": readable_dart_pkgs,
         # URL http polos (cleartext) tertanam, termasuk localhost (statis tak bisa memastikan
         # server benar melayani cleartext → temuan ditandai needs-dynamic).
@@ -418,6 +421,25 @@ def _check_unpack_size(z: zipfile.ZipFile) -> None:
     if len(infos) > MAX_ENTRIES or total > MAX_UNPACKED_BYTES:
         raise ValueError(f"APK terlalu besar untuk diekstrak ({len(infos)} file, {total // 2**20} MB; "
                          f"batas {MAX_ENTRIES} file / {MAX_UNPACKED_BYTES // 2**20} MB)")
+
+
+def _safe(getter):
+    """androguard melempar KeyError untuk atribut manifest yang absen (mis. versionName)."""
+    try:
+        return getter()
+    except (KeyError, AttributeError, ValueError):
+        return None
+
+
+def _libapp_too_large(apk_path: str) -> bool:
+    """True bila ada libapp.so melebihi MAX_LIBAPP_BYTES (analisis kode Dart dilewati), supaya
+    laporan tak salah menyebutnya build debug."""
+    try:
+        with zipfile.ZipFile(apk_path) as z:
+            return any(i.filename.endswith("/libapp.so") and i.file_size > MAX_LIBAPP_BYTES
+                       for i in z.infolist())
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def _read_libapp(apk_path: str) -> bytes:

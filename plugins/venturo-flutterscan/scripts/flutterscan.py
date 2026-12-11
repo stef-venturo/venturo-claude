@@ -64,7 +64,8 @@ def _controls(facts: dict, re_facts: dict, sens: str) -> list[dict]:
     sensitif; render menandai WARNING bila kontrol relevan tapi absen."""
     has_re = bool(re_facts)   # False = tak ada libapp.so (build debug / bukan Flutter)
     nsc = facts.get("nsc") or {}
-    no_dart = "tak bisa dicek: tak ada libapp.so (build debug / bukan Flutter)"
+    no_dart = ("tak dicek: libapp.so melebihi batas ukuran analisis" if facts.get("libapp_too_large")
+               else "tak bisa dicek: tak ada libapp.so (build debug / bukan Flutter)")
     rp = re_facts.get("readable_dart_pkgs", 0)
     obf_unknown = not has_re or 0 < rp < 20   # ambang sama dengan rules.py (obfuscation)
 
@@ -105,6 +106,7 @@ def build(apk_path, facts, re_facts, F) -> dict:
             "app_name": facts.get("package", "?"), "package": facts.get("package"),
             "version_name": facts.get("version_name"), "flutter": facts.get("is_flutter"),
             "min_sdk": facts.get("min_sdk"), "target_sdk": facts.get("target_sdk"),
+            "libapp_too_large": bool(facts.get("libapp_too_large")),
         },
         "scan": {
             "static_tools": ["androguard"] + (["gitleaks"] if any(x["source"] == "gitleaks" for x in F.items) else [])
@@ -119,7 +121,8 @@ def build(apk_path, facts, re_facts, F) -> dict:
         "controls": _controls(facts, re_facts, _sensitivity(facts, re_facts)["level"]),
         # host backend saja; jalur API cuma dihitung. Daftar jalur sengaja tak ditulis: laporan bisa
         # beredar (jangan jadi peta serangan), dan jalur dari string mentah tak bisa diandalkan.
-        "endpoints": {"hosts": re_facts.get("hosts", []), "path_count": len(re_facts.get("endpoints") or [])},
+        "endpoints": {"hosts": re_facts.get("hosts", []),
+                      "path_count": re_facts.get("endpoint_count") or len(re_facts.get("endpoints") or [])},
         "findings": F.items,
         # aturan akses backend (Firebase Rules / Supabase RLS): tak terlihat statik, wajib dicek manusia
         "must_check": [{"id": x["id"], "title": x["title"], "steps": x["must_check"]}
@@ -147,6 +150,16 @@ def _selfcheck() -> None:
     ph = _facts_from_text("https://xxx.supabase.co https://your-server.com http://your-project.io "
                           "https://abcxyz.supabase.co https://api.tokoku.id https://xbox.com")
     assert ph["hosts"] == ["abcxyz.supabase.co", "api.tokoku.id", "xbox.com"], ph["hosts"]
+    # jumlah jalur = jumlah sebenarnya, bukan daftar yang dipotong 40
+    many = _facts_from_text(" ".join(f"/api/v1/r{i}" for i in range(55)))
+    assert many["endpoint_count"] == 55 and len(many["endpoints"]) == 40, many["endpoint_count"]
+    Fm = Findings(); apply_rules({}, {**many, "re_source": "strings"}, [], Fm)
+    assert any("55 jalur API, host: tak terdeteksi" in x["evidence"] for x in Fm.items), "hitung 55 + host kosong jujur"
+    assert build("m.apk", {"is_flutter": True}, {**many, "re_source": "strings"}, Fm)["endpoints"]["path_count"] == 55
+    # libapp.so terlalu besar: laporan tak boleh menyebutnya build debug
+    big = {c["id"]: c for c in _controls({"libapp_too_large": True}, {}, "low")}
+    assert "batas ukuran" in big["obfuscation"]["note"], big["obfuscation"]
+
     assert ph["cleartext_urls"] == [], ph["cleartext_urls"]
     Fn = Findings(); apply_rules({}, {}, [], Fn)
     assert not any(x["category"] == "MSTG-RESILIENCE-2" for x in Fn.items), "tanpa libapp.so jangan nilai obfuscation"
@@ -263,6 +276,7 @@ def _selfcheck() -> None:
     assert kinds == [("JWT", "public"), ("JWT", "secret"), ("JWT", "token"),
                      ("Supabase key", "public"), ("Supabase key", "secret")], f"backend key classes: {kinds}"
     assert all("…" in k["masked"] and "q" * 20 not in k["masked"] for k in bk), "backend key must be masked"
+    assert all(k["masked"].endswith("karakter)") for k in bk), "masking tanpa ekor nilai"
     assert scan_backend_keys('prefix only "sb_secret_" "sb_publishable_"') == [], "SDK prefix literal is not a key"
     Fk = Findings(); _backend_key_findings([k for k in bk if k["kind"] == "public"], "t", Fk)
     assert [x["severity"] for x in Fk.items] == ["medium"] and Fk.items[0].get("must_check"), "public key: medium + wajib cek RLS, bukan high"

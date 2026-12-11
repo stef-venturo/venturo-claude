@@ -532,15 +532,15 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               highlight=keys)
     if re_facts.get("endpoints"):
         hosts = re_facts.get("hosts", [])
-        eps = re_facts.get("endpoints", [])
+        n_eps = re_facts.get("endpoint_count") or len(re_facts.get("endpoints", []))
         F.add(B, "info", "confirmed", "MSTG-ARCH-2", "Seluruh daftar server & API bisa dibongkar dari APK",
-              "libapp.so", f"{len(eps)} jalur API, host: {', '.join(hosts[:3])}",
+              "libapp.so", f"{n_eps} jalur API, host: {', '.join(hosts[:3]) or 'tak terdeteksi'}",
               "Tegakkan otorisasi per-objek & per-role di server; jangan andalkan ketidaktahuan.", tags=["attack-surface"],
               why="Severity info: ini sifat semua app (kode bisa di-RE); jadi pengingat bahwa keamanan harus di server, bukan di 'rahasianya' alamat.",
               impact="Penyerang tahu persis semua alamat server dan jalur API yang dipakai app, jadi bisa langsung mencoba menyerang/menyalahgunakan server tanpa perlu menebak. Pertahanan HARUS di sisi server (otorisasi per-user), bukan mengandalkan alamat yang tersembunyi.",
               # daftar jalur sengaja TIDAK ditampilkan: laporan bisa beredar, jadi jangan jadi peta serangan
               detail="HOST:\n" + "\n".join(f"  {h}" for h in hosts)
-                     + f"\n\n{len(eps)} jalur API terbaca (daftarnya tidak ditampilkan di laporan).",
+                     + f"\n\n{n_eps} jalur API terbaca (daftarnya tidak ditampilkan di laporan).",
               highlight=hosts)
     if re_facts.get("sentry_setuser"):
         if re_facts.get("sentry_disabled"):  # peredam noise: DSN kosong = tak ada data terkirim

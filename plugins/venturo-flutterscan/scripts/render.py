@@ -220,6 +220,10 @@ def render(data):
                   'Pindai ini hanya <b style="display:inline">permukaan</b> (manifest, resources, secret). '
                   'Kode aplikasi (DEX/Kotlin) <b style="display:inline">tidak dibongkar/dianalisis</b> — '
                   'pemindai kode ini khusus Flutter. Skor &amp; temuan hanya mencakup yang diperiksa, bukan logika aplikasi.</div>')
+    elif "libapp-strings" not in tool_list and t.get("libapp_too_large"):
+        notice = ('<div class="notice"><b>Kode Dart tidak dianalisis.</b>'
+                  'libapp.so melebihi batas ukuran analisis (512 MB), jadi temuan kripto, pinning, '
+                  'server backend, dan obfuscation belum dinilai.</div>')
     elif "libapp-strings" not in tool_list:
         notice = ('<div class="notice"><b>Kode Dart tidak terbaca.</b>'
                   'APK ini tidak memuat libapp.so (biasanya build debug), jadi temuan kripto, pinning, '
@@ -561,6 +565,9 @@ def _selfcheck():
     assert '<div class="notice' not in out, "flutter release scan should have no notice banner"
     dbg = render({**data, "scan": {**data["scan"], "static_tools": ["androguard"]}})
     assert "Kode Dart tidak terbaca" in dbg, "no libapp.so must show an honest banner"
+    huge = render({**data, "target": {**data["target"], "libapp_too_large": True},
+                   "scan": {**data["scan"], "static_tools": ["androguard"]}})
+    assert "melebihi batas ukuran" in huge and "build debug" not in huge, "libapp besar bukan build debug"
     # gitleaks diminta tapi tak jalan → banner jujur
     gln = render({**data, "scan_meta": {"gitleaks": {"requested": True, "ran": False, "reason": "biner absen"}}})
     assert "Scan secret TIDAK dijalankan" in gln, "gitleaks-not-run must surface in report"
