@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -118,10 +119,13 @@ def _scan_tree(gitleaks: Path, root: Path) -> list[dict]:
     gitleaks dir tak paham .gitignore; tanpa ini build/.dart_tool (bisa GB-an) ikut dibaca lalu
     hasilnya cuma dibuang. Caranya: kebun symlink sementara berisi file yang relevan saja."""
     files = _git(root, "ls-files", "-co", "--exclude-standard", "-z").split("\0")
+    real_root = root.resolve()
     with tempfile.TemporaryDirectory() as farm:
         for f in filter(None, files):
             src, dst = root / f, Path(farm) / f
-            if src.is_file():
+            # gitleaks dijalankan --follow-symlinks: symlink di repo yang menunjuk ke LUAR repo
+            # (mis. ~/.ssh) jangan ikut dipindai. Hanya file yang hasil resolve-nya di dalam repo.
+            if src.is_file() and src.resolve().is_relative_to(real_root):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.symlink_to(src)
         return _gitleaks(gitleaks, "dir", Path(farm))
@@ -181,11 +185,17 @@ def _selfcheck(gitleaks: Path | None) -> None:
         # secret di POSISI nama (kunci YAML): nama = secret itu sendiri -> wajib tak keluar
         (repo / "k.yaml").write_text(f"{fake}: true\n")
         (repo / ".env").write_text(f"AWS_KEY={fake}\n")
+        # Review atasan #5: symlink ke file di LUAR repo tak boleh ikut dipindai
+        outside = Path(tempfile.mkdtemp())
+        (outside / "s.env").write_text("AWS_KEY=" + "AKIA" + "Q8W2ERTY5UIOPLKJ" + "\n")
+        (repo / "link.env").symlink_to(outside / "s.env")
         g = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(repo), *g, "commit", "-qm", "x"], check=True)
         rep = scan(repo, gitleaks)
+        shutil.rmtree(outside)
+        assert not any(f["File"] == "link.env" for f in rep["working_tree"]), "symlink ke luar repo ikut dipindai"
         dumped = json.dumps(rep)
         assert fake not in dumped and fake[4:] not in dumped, "NILAI SECRET BOCOR ke output"
         assert any(f["File"] == "lib/k.dart" and f["ships_in_apk"] for f in rep["history"]), rep
