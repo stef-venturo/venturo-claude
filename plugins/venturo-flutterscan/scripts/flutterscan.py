@@ -12,9 +12,9 @@ import re
 from datetime import datetime, timezone
 
 from facts import (_loc_stream, apk_facts, detect_security_libs, mine_blutter, mine_strings,
-                   parse_components, run_gitleaks, scan_embedded_secrets)
+                   parse_components, run_gitleaks, scan_backend_keys, scan_embedded_secrets)
 from findings import CONF_FACTOR, DANGEROUS, HIGH_FLOOR, HIGH_SOFT_CAP, SEV_PENALTY, Findings, compute_score
-from rules import NOT_OBF_TITLE, apply_rules
+from rules import NOT_OBF_TITLE, _backend_key_findings, apply_rules
 
 # dipakai cli.py lewat `import flutterscan as fscan`
 __all__ = ["apk_facts", "mine_blutter", "mine_strings", "run_gitleaks", "Findings", "apply_rules",
@@ -181,6 +181,22 @@ def _selfcheck() -> None:
     es = scan_embedded_secrets("x " + "AKIA" + "TESTFAKEKEY00000" + " y ghp_" + "a" * 36 + " z")
     assert {s["type"] for s in es} == {"AWS access key", "GitHub token"}, "embedded-secret match"
     assert scan_embedded_secrets("no secrets here, just AKIA short") == [], "no false secret match"
+    # FEI-95-1: key Supabase/JWT diklasifikasi; anon/publishable TIDAK boleh high (alarm palsu)
+    import base64 as _b64
+    def _jwt(role):  # JWT palsu dirakit runtime (tak ada token utuh di repo)
+        enc = lambda d: _b64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+        return f"{enc({'alg': 'HS256'})}.{enc({'role': role, 'iss': 'supabase'})}." + "s" * 43
+    bk = scan_backend_keys(" ".join([_jwt("anon"), _jwt("service_role"), _jwt("authenticated"),
+                                     "sb_publishable_" + "p" * 31, "sb_secret_" + "q" * 31, '"sb_secret_"']))
+    kinds = sorted((k["type"], k["kind"]) for k in bk)
+    assert kinds == [("JWT", "public"), ("JWT", "secret"), ("JWT", "token"),
+                     ("Supabase key", "public"), ("Supabase key", "secret")], f"backend key classes: {kinds}"
+    assert all("…" in k["masked"] and "q" * 20 not in k["masked"] for k in bk), "backend key must be masked"
+    assert scan_backend_keys('prefix only "sb_secret_" "sb_publishable_"') == [], "SDK prefix literal is not a key"
+    Fk = Findings(); _backend_key_findings([k for k in bk if k["kind"] == "public"], "t", Fk)
+    assert [x["severity"] for x in Fk.items] == ["info"], "public key must be info, not high"
+    Fk = Findings(); _backend_key_findings(bk, "t", Fk)
+    assert sorted(x["severity"] for x in Fk.items) == ["high", "info", "medium"], "secret/token/public severities"
     assert "MSTG-CODE-1" in cats, "janus rule missing"
     assert any(x["severity"] == "high" for x in F.items), "no high finding"
     assert any(x.get("why") for x in F.items if x["severity"] == "high"), "high finding lacks 'why'"

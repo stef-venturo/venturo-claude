@@ -16,6 +16,44 @@ NOT_OBF_WHY = ("Severity low: nama paket/kelas Dart terbaca, jadi logika app & d
 
 # ---------- aturan: fakta -> temuan ----------
 
+def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
+    """Key Supabase/JWT di snapshot Dart. Severity menurut jenis key, BUKAN sekadar ada:
+    anon/publishable memang dirancang tertanam di klien (high di sini = alarm palsu)."""
+    def _of(kind): return [k["masked"] for k in keys if k["kind"] == kind]
+    def _label(k): return f"{k['type']}" + (f" role={k['role']}" if k["role"] else "") + f": {k['masked']}"
+    secret, public, token = _of("secret"), _of("public"), _of("token")
+    if secret:
+        F.add(B, "high", "suspected", "MSTG-STORAGE-1",
+              "Key admin backend (Supabase secret/service_role) tertanam di APK",
+              "libapp.so (Dart/biner)", f"{len(secret)} key admin",
+              "Cabut & rotasi key ini sekarang. Key admin hanya boleh di server/Edge Function, klien pakai anon/publishable.",
+              cwe="CWE-798", tags=["secret"],
+              why="Severity high (suspected): sb_secret_ / JWT role=service_role melewati RLS (aturan akses per baris), "
+                  "jadi pemegangnya punya akses penuh ke database proyek.",
+              impact="Siapa pun yang mengunduh APK bisa membaca, mengubah, atau menghapus SEMUA data di database Supabase.",
+              detail="\n".join(_label(k) for k in keys if k["kind"] == "secret"), highlight=secret)
+    if token:
+        F.add(B, "medium", "suspected", "MSTG-STORAGE-1",
+              "Token JWT tertanam di APK (peran tidak dikenal)",
+              "libapp.so (Dart/biner)", f"{len(token)} JWT tanpa role anon/service_role",
+              "Cek token ini dipakai untuk apa. Token akses jangan di-hardcode; ambil dari login/backend saat runtime.",
+              cwe="CWE-798", tags=["secret"],
+              why="Severity medium (suspected): JWT di-hardcode bisa jadi token akses berumur panjang. "
+                  "Statik tidak bisa memastikan masih berlaku atau aksesnya apa.",
+              impact="Bila token masih berlaku, siapa pun bisa memakai akses yang sama dengan app ini ke API terkait.",
+              detail="\n".join(_label(k) for k in keys if k["kind"] == "token"), highlight=token)
+    if public:
+        F.add(B, "info", "suspected", "MSTG-STORAGE-1",
+              "Key publik Supabase (anon/publishable) tertanam di APK, wajar asal RLS aktif",
+              "libapp.so (Dart/biner)", f"{len(public)} key publik",
+              "Pastikan Row Level Security aktif di SEMUA tabel dan policy-nya membatasi per user.",
+              cwe="CWE-284", tags=["config"],
+              why="Severity info: key ini memang dirancang ada di app. Keamanannya bergantung pada RLS di server, "
+                  "yang tidak terlihat dari APK.",
+              impact="Bila ada tabel tanpa RLS, siapa pun yang memegang key ini bisa membaca/mengubah tabel tersebut.",
+              detail="\n".join(_label(k) for k in keys if k["kind"] == "public"), highlight=public)
+
+
 def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -> None:
     A = "androguard"
     # RE penuh (Blutter) vs fallback string libapp.so: label harus jujur soal mana yang jalan
@@ -332,6 +370,7 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                      "sumber daya cloud/repo/pembayaran atas nama proyek — biaya atau kebocoran data.",
               detail="\n".join(masked_s),
               highlight=[_mask(s["match"]) for s in secs])
+    _backend_key_findings(re_facts.get("backend_keys") or [], B, F)
     if re_facts.get("cleartext_urls"):
         urls = re_facts["cleartext_urls"]
         if cleartext_blocked:

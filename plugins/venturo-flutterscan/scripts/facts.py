@@ -2,6 +2,7 @@
 string mentah libapp.so). Tidak menilai apa pun; penilaian ada di rules.py."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 import subprocess
@@ -270,6 +271,44 @@ def scan_embedded_secrets(txt: str) -> list[dict]:
     return out[:10]
 
 
+# Key backend (Supabase/JWT). Beda dgn _SECRET_RX: sebagian memang PUBLIK by design
+# (anon / publishable, aman di klien selama RLS aktif), jadi dipisah per jenis supaya
+# tidak jadi alarm palsu high. Nilai TIDAK disimpan, hanya versi tersamar.
+# SDK supabase_flutter memuat literal prefiks "sb_secret_" tanpa isi -> wajib ada ekor.
+_SB_KEY_RX = re.compile(r"sb_(publishable|secret)_[A-Za-z0-9_-]{20,}")
+_JWT_RX = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{20,}")
+
+
+def _mask(s: str) -> str:
+    return s if len(s) <= 14 else f"{s[:10]}…{s[-4:]}"
+
+
+def _jwt_role(token: str) -> str | None:
+    """Klaim 'role' dari payload JWT (tanpa verifikasi tanda tangan; cuma klasifikasi)."""
+    try:
+        seg = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+    except (ValueError, IndexError):
+        return None
+    role = payload.get("role") if isinstance(payload, dict) else None
+    return role if isinstance(role, str) else None
+
+
+def scan_backend_keys(txt: str) -> list[dict]:
+    """Key Supabase format baru + JWT tertanam, diklasifikasi:
+    secret (sb_secret_, JWT role=service_role) / public (sb_publishable_, JWT role=anon) /
+    token (JWT lain: peran tak dikenal, perlu dicek manusia)."""
+    out: list[dict] = []
+    for m in sorted({m.group(0) for m in _SB_KEY_RX.finditer(txt)})[:5]:
+        kind = "secret" if m.startswith("sb_secret_") else "public"
+        out.append({"type": "Supabase key", "kind": kind, "role": None, "masked": _mask(m)})
+    for m in sorted(set(_JWT_RX.findall(txt)))[:5]:
+        role = _jwt_role(m)
+        kind = {"service_role": "secret", "anon": "public"}.get(role or "", "token")
+        out.append({"type": "JWT", "kind": kind, "role": role, "masked": _mask(m)})
+    return out
+
+
 def _clean_ep(p: str) -> str | None:
     """Saring string yang jelas BUKAN endpoint (skeleton tanggal intl, aset, path file/doc)."""
     p = p.rstrip(".,")
@@ -371,6 +410,7 @@ def _facts_from_text(txt: str) -> dict:
             r'[a-z0-9][a-z0-9.-]*\.(?:firebasestorage\.app|appspot\.com)', txt, re.I)})[:10],
         "dart_api_keys": sorted(set(re.findall(r'AIza[A-Za-z0-9_-]{35}', txt)))[:5],
         "embedded_secrets": scan_embedded_secrets(txt),   # AWS/GitHub/Stripe/PEM di biner (gitleaks lewati .so)
+        "backend_keys": scan_backend_keys(txt),           # Supabase sb_*/JWT, diklasifikasi secret/public/token
         "sentry_setuser": "setUser" in txt and "Sentry" in txt,
         "sentry_disabled": bool(re.search(r"Sentry disabled|SENTRY_DSN[^\n]*(?:tidak|not|kosong|empty)", txt, re.I)),
         "loc_stream": _loc_stream(txt),
