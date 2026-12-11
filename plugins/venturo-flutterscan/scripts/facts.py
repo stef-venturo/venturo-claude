@@ -113,6 +113,7 @@ def apk_facts(apk_path: str) -> dict:
             low = nsc_xml.lower()
             nsc["trust_user_ca"] = bool(re.search(r'<certificates[^>]*src="user"', nsc_xml))
             nsc["cleartext_permitted"] = 'cleartexttrafficpermitted="true"' in low
+            nsc["cleartext_domains"] = _nsc_cleartext_domains(nsc_xml)
             nsc["pinning"] = "<pin-set" in low or "<pin " in low
             nsc["raw"] = re.sub(r"\n\s*\n", "\n", nsc_xml).strip()
             break
@@ -271,6 +272,26 @@ def scan_embedded_secrets(txt: str) -> list[dict]:
     return out[:10]
 
 
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _nsc_cleartext_domains(nsc_xml: str) -> list[str] | None:
+    """Domain yang diizinkan cleartext oleh NSC. None = berlaku global (base-config) atau XML
+    tak terbaca (anggap terburuk). Dipakai membedakan izin HTTP ke localhost saja (trafik
+    tak keluar HP) dari izin ke server sungguhan."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(nsc_xml)
+    except ET.ParseError:
+        return None
+    if (root.find("base-config") is not None
+            and root.find("base-config").get("cleartextTrafficPermitted") == "true"):
+        return None
+    return sorted({(d.text or "").strip().lower()
+                   for dc in root.iter("domain-config") if dc.get("cleartextTrafficPermitted") == "true"
+                   for d in dc.findall("domain")})
+
+
 # Key backend (Supabase/JWT). Beda dgn _SECRET_RX: sebagian memang PUBLIK by design
 # (anon / publishable, aman di klien selama RLS aktif), jadi dipisah per jenis supaya
 # tidak jadi alarm palsu high. Nilai TIDAK disimpan, hanya versi tersamar.
@@ -398,11 +419,17 @@ def _facts_from_text(txt: str) -> dict:
         "readable_dart_pkgs": readable_dart_pkgs,
         # URL http polos (cleartext) tertanam, termasuk localhost (statis tak bisa memastikan
         # server benar melayani cleartext → temuan ditandai needs-dynamic).
+        # host tanpa titik selain localhost = teks petunjuk terjemahan (http://deine-server-ip), bukan URL
         "cleartext_urls": sorted({u for u in re.findall(r'http://[A-Za-z0-9.\-]+(?::\d{2,5})?', txt)
-                                  if not any(b in u.lower() for b in DOC_BLOCK)})[:10],
+                                  if not any(b in u.lower() for b in DOC_BLOCK)
+                                  and ("." in u[7:] or u[7:].split(":")[0] == "localhost")})[:10],
+        # Token ber-garis-bawah = NAMA ENUM cipher flutter_secure_storage (Android), BUKAN kode
+        # crypto app. v9 default CBC + RSA PKCS1; v10+ default GCM + OAEP. Nama enum yang tak
+        # dipakai ikut terbuang tree-shaking, jadi CBC tanpa GCM = app memakai default v9.
         "aes_gcm": "AES_GCM_NoPadding" in txt,
         "aes_cbc": "AES_CBC_PKCS7Padding" in txt,
-        "rsa_pkcs1": bool(re.search(r"RSA_ECB_PKCS1Padding|RSA/ECB/PKCS1", txt)),
+        "rsa_pkcs1": "RSA_ECB_PKCS1Padding" in txt,
+        "rsa_pkcs1_java": "RSA/ECB/PKCS1" in txt,   # bentuk transformasi Java: crypto app sungguhan
         "hmac": bool(re.search(r"Hmac|HMAC", txt)),
         # bucket Firebase Storage (tanpa skema http:// → luput dari host_rx) & key Google
         # yang terkubur di snapshot Dart (gitleaks sering lewat di .so biner)

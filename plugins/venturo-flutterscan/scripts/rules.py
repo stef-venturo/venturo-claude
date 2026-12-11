@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from facts import LOOPBACK_HOSTS
 from findings import DANGEROUS, Findings
 
 # Dart tanpa --obfuscate: low (bukan info) supaya skor turun & masuk rencana perbaikan;
@@ -65,8 +66,11 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
     # kalau diblokir, app tak bisa konek cleartext -> URL http sisa = risiko rendah (kecuali
     # pengecualian NSC / dibuka di browser-WebView eksternal).
     _nsc_cb = facts.get("nsc") or {}
+    _ct_domains = _nsc_cb.get("cleartext_domains")
+    # NSC cuma membuka HTTP ke localhost -> trafik tak keluar HP, bukan celah jaringan
+    nsc_loopback_only = bool(_ct_domains) and set(_ct_domains) <= LOOPBACK_HOSTS
     cleartext_blocked = ((ct_attr == "false") or (ct_attr is None and tsdk >= 28)) \
-        and not _nsc_cb.get("cleartext_permitted")
+        and (not _nsc_cb.get("cleartext_permitted") or nsc_loopback_only)
     if ct_attr == "true":
         F.add(A, "high", "confirmed", "MSTG-NETWORK-2", "Lalu lintas HTTP polos diizinkan (bisa disadap)",
               "AndroidManifest (usesCleartextTraffic=true)", 'android:usesCleartextTraffic="true"',
@@ -119,7 +123,14 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               why="Severity medium: memercayai user-CA membuat sertifikat sadap yang dipasang di HP langsung diterima app.",
               impact="Sertifikat proxy yang dipasang di HP (mis. untuk menyadap, atau oleh malware) akan dipercaya app — MITM & pembacaan trafik HTTPS jadi mudah tanpa perlu membongkar pinning.",
               detail=nsc.get("raw", ""), highlight=['src="user"'])
-    if nsc.get("cleartext_permitted"):
+    if nsc.get("cleartext_permitted") and nsc_loopback_only:
+        F.add(A, "info", "confirmed", "MSTG-NETWORK-2", "HTTP polos hanya diizinkan ke localhost (tidak keluar HP)",
+              "network_security_config.xml", "cleartext untuk: " + ", ".join(_ct_domains),
+              "Tidak perlu tindakan selama daftar domain cleartext hanya localhost/127.0.0.1.", cwe="CWE-319", tags=["network"],
+              why="Severity info: izin HTTP polos dibatasi ke alamat loopback (layanan di HP itu sendiri). "
+                  "Trafiknya tidak lewat jaringan, jadi tidak bisa disadap dari WiFi.",
+              detail=nsc.get("raw", ""), highlight=['cleartextTrafficPermitted="true"'])
+    elif nsc.get("cleartext_permitted"):
         F.add(A, "high", "confirmed", "MSTG-NETWORK-2", "network_security_config mengizinkan HTTP polos",
               "network_security_config.xml", 'cleartextTrafficPermitted="true"',
               "Set cleartextTrafficPermitted=false; paksa HTTPS.", cwe="CWE-319", tags=["network"],
@@ -309,28 +320,36 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                   "libapp.so", f"hanya {rp} path package:*.dart terbaca; Blutter gagal utk versi Dart ini",
                   "Nilai manual / jalankan RE di lingkungan yang mendukung versi Dart-nya.", tags=["resilience"],
                   why="Blutter tak bisa membongkar app ini & sinyal string ambigu → jangan diasumsikan aman maupun tidak.")
-    if re_facts.get("aes_cbc"):
-        # P4: JANGAN bungkam hanya karena ada HMAC/GCM di suatu tempat (bisa utk hal lain).
-        # Tampilkan temuan CBC; bila primitif terotentikasi juga ada, beri caveat (perlu cek call-site).
-        authed = re_facts.get("aes_gcm") or re_facts.get("hmac")
-        cav = (" Catatan: primitif terotentikasi (GCM/HMAC) juga terdeteksi di biner — "
-               "belum tentu melindungi CBC ini; verifikasi di call-site." if authed else "")
-        F.add(B, "high", "suspected", "MSTG-CRYPTO-2", "Data terenkripsi bisa diubah tanpa ketahuan (AES/CBC tanpa pengaman keaslian)",
-              "libapp.so (Dart)", "AES_CBC_PKCS7Padding terdeteksi" + (" (GCM/HMAC juga ada — verifikasi)" if authed else " tanpa HMAC/GCM"),
-              "Pakai AES-GCM atau encrypt-then-MAC. Verifikasi data yang dienkripsi & apakah CBC ini di-MAC.", cwe="CWE-326", tags=["crypto"],
-              why="Severity high: CBC tanpa MAC/GCM tidak terotentikasi — ciphertext bisa dimodifikasi (bit-flip/padding-oracle) tanpa terdeteksi." + cav,
-              impact="Penyerang yang bisa menyentuh data terenkripsi (di jaringan atau di storage) bisa membalik/menyisipkan byte — misalnya mengubah status, peran, atau nominal — dan app tetap menerimanya sebagai sah karena tak ada pengecekan keaslian." + cav,
-              detail="\n".join(re_facts.get("raw_crypto", [])) or "AES_CBC_PKCS7Padding (pola terdeteksi di object pool)",
-              highlight=["AES_CBC_PKCS7Padding", "AES_GCM_NoPadding", "Hmac", "HMAC"])
-    if re_facts.get("rsa_pkcs1"):
+    if re_facts.get("aes_cbc") or re_facts.get("rsa_pkcs1"):
+        # Token AES_CBC_PKCS7Padding / RSA_ECB_PKCS1Padding = nama enum cipher flutter_secure_storage
+        # (default v9), BUKAN crypto buatan app. Dulu dicap high "AES/CBC tanpa MAC" -> alarm palsu
+        # di app OSS (Immich). Risiko nyata kecil: kuncinya di Keystore, mengubah ciphertext butuh
+        # akses tulis ke data privat app (root).
+        found = [t for t, k in (("AES_CBC_PKCS7Padding", "aes_cbc"), ("RSA_ECB_PKCS1Padding", "rsa_pkcs1"))
+                 if re_facts.get(k)]
+        both = " (opsi GCM juga direferensikan; cek AndroidOptions yang dipakai)" if re_facts.get("aes_gcm") else ""
+        F.add(B, "low", "suspected", "MSTG-CRYPTO-2",
+              "flutter_secure_storage memakai cipher default lama (AES-CBC / RSA PKCS#1)",
+              "libapp.so (Dart)", ", ".join(found) + " terdeteksi" + both,
+              "Upgrade flutter_secure_storage ke v10+ (default AES-GCM + RSA-OAEP), atau set "
+              "AndroidOptions(storageCipherAlgorithm: AES_GCM_NoPadding, keyCipherAlgorithm: RSA_ECB_OAEPwithSHA_256andMGF1Padding).",
+              cwe="CWE-326", tags=["crypto", "storage"],
+              why="Severity low: nama cipher ini berasal dari pengaturan flutter_secure_storage (default versi 9), "
+                  "bukan kode enkripsi buatan app. CBC tanpa MAC secara teori bisa diubah tanpa ketahuan, tapi kuncinya "
+                  "tersimpan di Android Keystore dan file-nya ada di folder privat app.",
+              impact="Penyerang perlu akses root ke HP untuk menyentuh data ini; dengan akses itu ia biasanya sudah bisa "
+                     "melakukan hal yang lebih parah. Upgrade tetap disarankan karena murah.",
+              detail="\n".join(re_facts.get("raw_crypto", [])) or ", ".join(found),
+              highlight=found)
+    if re_facts.get("rsa_pkcs1_java"):
         F.add(B, "medium", "suspected", "MSTG-CRYPTO-3", "RSA memakai padding PKCS#1 v1.5 (rawan padding-oracle)",
-              "libapp.so (Dart)", "RSA_ECB_PKCS1Padding terdeteksi",
+              "libapp.so (Dart)", "transformasi RSA/ECB/PKCS1 terdeteksi",
               "Pakai RSA-OAEP (RSA/ECB/OAEPWithSHA-256) untuk enkripsi; untuk tanda tangan pakai RSASSA-PSS.",
               cwe="CWE-780", tags=["crypto"],
               why="Severity medium (suspected): PKCS#1 v1.5 rawan serangan padding-oracle (Bleichenbacher) bila klien/server membocorkan selisih respons saat padding salah — perlu verifikasi apakah dipakai untuk enkripsi dan apakah oracle-nya ada.",
               impact="Kalau RSA ini mengenkripsi data sensitif dan ada selisih respons saat padding salah, penyerang bisa memulihkan plaintext (mis. kunci sesi) tanpa tahu private key.",
-              detail="\n".join(re_facts.get("raw_crypto", [])) or "RSA_ECB_PKCS1Padding",
-              highlight=["RSA_ECB_PKCS1Padding"])
+              detail="\n".join(re_facts.get("raw_crypto", [])) or "RSA/ECB/PKCS1",
+              highlight=["RSA/ECB/PKCS1"])
     if re_facts.get("fb_buckets"):
         buckets = re_facts["fb_buckets"]
         F.add(B, "high", "needs-dynamic", "MSTG-NETWORK-1",
@@ -371,8 +390,10 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               detail="\n".join(masked_s),
               highlight=[_mask(s["match"]) for s in secs])
     _backend_key_findings(re_facts.get("backend_keys") or [], B, F)
-    if re_facts.get("cleartext_urls"):
-        urls = re_facts["cleartext_urls"]
+    urls = re_facts.get("cleartext_urls") or []
+    if nsc_loopback_only:   # URL localhost sudah dijelaskan temuan NSC info; jangan dihitung backend
+        urls = [u for u in urls if u[7:].split(":")[0] not in LOOPBACK_HOSTS]
+    if urls:
         if cleartext_blocked:
             # Platform memblokir cleartext -> URL http sisa kemungkinan tak terpakai sbg cleartext.
             # Turunkan ke LOW (hindari false-positive HIGH yg kontradiksi dgn "cleartext diblokir").
@@ -520,7 +541,7 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               highlight=["freerasp", "talsec", "frida", "RootBeer", "magisk"])
     if re_facts.get("aes_gcm") or re_facts.get("hmac"):
         algo = "AES-GCM" if re_facts.get("aes_gcm") else "HMAC (encrypt-then-MAC)"
-        good("MSTG-CRYPTO-2", f"Enkripsi terotentikasi dipakai ({algo})", "libapp.so (Dart)",
+        good("MSTG-CRYPTO-2", f"Enkripsi terotentikasi tersedia ({algo})", "libapp.so (Dart)",
              f"{algo} terdeteksi di object pool",
              "Mode terotentikasi menjamin keaslian data terenkripsi → perubahan ciphertext terdeteksi (beda dari CBC telanjang).", ["crypto"])
     if re_facts.get("tls_pinning"):  # P2: pinning level-Dart (dulu kebaca "tak ada" krn cuma cek NSC)

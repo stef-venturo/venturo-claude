@@ -11,7 +11,7 @@ import json
 import re
 from datetime import datetime, timezone
 
-from facts import (_loc_stream, apk_facts, detect_security_libs, mine_blutter, mine_strings,
+from facts import (_facts_from_text, _loc_stream, _nsc_cleartext_domains, apk_facts, detect_security_libs, mine_blutter, mine_strings,
                    parse_components, run_gitleaks, scan_backend_keys, scan_embedded_secrets)
 from findings import CONF_FACTOR, DANGEROUS, HIGH_FLOOR, HIGH_SOFT_CAP, SEV_PENALTY, Findings, compute_score
 from rules import NOT_OBF_TITLE, _backend_key_findings, apply_rules
@@ -197,6 +197,25 @@ def _selfcheck() -> None:
     assert [x["severity"] for x in Fk.items] == ["info"], "public key must be info, not high"
     Fk = Findings(); _backend_key_findings(bk, "t", Fk)
     assert sorted(x["severity"] for x in Fk.items) == ["high", "info", "medium"], "secret/token/public severities"
+    # FEI-95-5 (AppFlowy): NSC cleartext cuma ke localhost -> info, bukan high
+    lo = '<network-security-config><domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain><domain>localhost</domain></domain-config></network-security-config>'
+    real = lo.replace("<domain>localhost</domain>", "<domain>api.x.id</domain>")
+    base = '<network-security-config><base-config cleartextTrafficPermitted="true"/></network-security-config>'
+    assert _nsc_cleartext_domains(lo) == ["127.0.0.1", "localhost"] and _nsc_cleartext_domains(base) is None, "nsc domains"
+    def _net(nsc_xml):
+        f2 = {**facts, "cleartext_attr": None, "cleartext": False, "nsc": {"found": True, "cleartext_permitted": True,
+              "cleartext_domains": _nsc_cleartext_domains(nsc_xml), "raw": nsc_xml}}
+        F2 = Findings(); apply_rules(f2, {"cleartext_urls": ["http://localhost:11434", "http://a.x.id"]}, [], F2)
+        return [(x["severity"], x["evidence"]) for x in F2.items if x["category"] == "MSTG-NETWORK-2"]
+    n_lo, n_real = _net(lo), _net(real)
+    assert [s for s, _ in n_lo] == ["info", "low"] and "localhost" not in str(n_lo[1]), f"loopback-only NSC: {n_lo}"
+    assert sorted(s for s, _ in n_real) == ["high", "high"], f"NSC real domain must stay high: {n_real}"
+    # FEI-95-5 (Immich): enum cipher flutter_secure_storage -> low, bukan high CBC
+    cr = [x for x in F.items if x["category"] == "MSTG-CRYPTO-2" and not x.get("positive")]
+    assert [x["severity"] for x in cr] == ["low"] and "flutter_secure_storage" in cr[0]["title"], "fss cipher must be low"
+    ft = _facts_from_text("http://deine-server-ip http://10.1.2.3:2283 http://localhost:1234 RSA/ECB/PKCS1Padding")
+    assert ft["cleartext_urls"] == ["http://10.1.2.3:2283", "http://localhost:1234"], f"placeholder url: {ft['cleartext_urls']}"
+    assert ft["rsa_pkcs1_java"] and not ft["rsa_pkcs1"], "java RSA form split from fss enum"
     assert "MSTG-CODE-1" in cats, "janus rule missing"
     assert any(x["severity"] == "high" for x in F.items), "no high finding"
     assert any(x.get("why") for x in F.items if x["severity"] == "high"), "high finding lacks 'why'"
