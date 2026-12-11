@@ -47,11 +47,10 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
 
 - Sampaikan ke user kemampuan mana yang aktif dan mana yang tidak, beserta baris
   `cara:`-nya. **Jangan memasang apa pun sendiri tanpa izin.**
-- **Tidak ada mode "lengkap" lagi.** Mode `--full` (Blutter) dicopot 11 Des 2026: tidak
-  mengubah satu pun temuan high/medium/low di 24 APK uji, tapi bisa memakan >12 GB RAM.
-  Kalau user minta "scan lengkap" atau "daftar endpoint lengkap", jelaskan bahwa scan biasa
-  sudah mencakup semua temuan keamanan, dan daftar jalur API sengaja tidak ditampilkan
-  (lihat Langkah 3). Jangan menawarkan memasang Blutter.
+- **Hanya ada satu jenis scan, dan itu sudah lengkap.** Kalau user minta "scan lengkap",
+  jawab singkat bahwa scan tadi sudah mencakup semua pemeriksaan. Jangan membahas mode lain,
+  flag lama, nama tool internal, atau riwayat perubahan plugin: itu urusan pemelihara plugin,
+  bukan pengguna. Untuk "daftar endpoint lengkap", lihat Langkah 3.
 - Windows: semuanya dijalankan di WSL.
 
 ## Tingkat scan (degrade)

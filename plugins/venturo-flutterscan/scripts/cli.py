@@ -326,8 +326,8 @@ def main() -> int:
     ap.add_argument("-V", "--version", action="version", version=f"flutterscan {VERSION}")
     old = [x for x in sys.argv[1:] if x.split("=", 1)[0] in REMOVED_FLAGS]
     if old:   # jangan gagal dgn "unrecognized arguments" yang membingungkan
-        print(f"{old[0]}: mode lengkap (Blutter) sudah dihapus. Jalankan tanpa flag itu; "
-              "scan biasa sudah mencakup semua temuan keamanan.", file=sys.stderr)
+        print(f"{old[0]}: opsi ini sudah tidak ada. Jalankan tanpa opsi itu; "
+              "scan biasa sudah mencakup semua pemeriksaan.", file=sys.stderr)
         return 2
     a = ap.parse_args()
 
