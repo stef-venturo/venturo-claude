@@ -92,11 +92,15 @@ else
 fi
 
 # ---------- 4. venv Python ----------
-if [ -x "$BW/venv/bin/python" ]; then
-  ok "venv sudah ada"
+# Siap = modul bisa di-import, bukan sekadar venv/bin/python ada: pip yang gagal di tengah
+# (jaringan putus) meninggalkan venv kosong; dulu run berikutnya melewatinya lalu blutter error.
+venv_ready() { "$BW/venv/bin/python" -c 'import elftools, requests' 2>/dev/null; }
+if venv_ready; then
+  ok "venv sudah ada (pyelftools, requests terpasang)"
 else
-  python3 -m venv "$BW/venv"
+  [ -x "$BW/venv/bin/python" ] || python3 -m venv "$BW/venv"
   "$BW/venv/bin/pip" install -q --disable-pip-version-check "pyelftools==0.33" "requests==2.34.2"
+  venv_ready || die "pip install selesai tapi pyelftools/requests tetap tak bisa di-import"
   ok "venv + pyelftools, requests"
 fi
 

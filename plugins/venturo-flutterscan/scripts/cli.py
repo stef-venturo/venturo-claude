@@ -161,7 +161,12 @@ def run_scan(apk: Path, blutter_out: Path | None, use_gitleaks: bool, quiet: boo
     secrets = []
     gl_status = gitleaks_status(bool(use_gitleaks), GITLEAKS.is_file())
     if gl_status["ran"]:
-        secrets = fscan.run_gitleaks(str(apk), str(GITLEAKS))
+        try:
+            secrets = fscan.run_gitleaks(str(apk), str(GITLEAKS))
+        except fscan.GitleaksSkipped as e:   # jujur: tak selesai != 0 secret
+            gl_status = {"requested": True, "ran": False, "reason": str(e)}
+            if not quiet:
+                status(f"  (gitleaks dilewati — {e}; temuan lain tetap jalan)")
     elif use_gitleaks and not quiet:
         status(f"  (gitleaks dilewati — {gl_status['reason']})")
     F = fscan.Findings()
@@ -230,6 +235,9 @@ def _check_python() -> tuple[bool, str, str]:
 def _check_blutter() -> tuple[bool, str, str]:
     need = [BLUTTER_WORK / "venv/bin/python", BLUTTER_WORK / "blutter/blutter.py"]
     missing = [str(p.relative_to(BLUTTER_WORK)) for p in need if not p.exists()]
+    if need[0].exists() and subprocess.run([str(need[0]), "-c", "import elftools, requests"],
+                                           capture_output=True).returncode != 0:
+        missing.append("pyelftools/requests di venv (install setengah jadi)")
     local_cap = any((BLUTTER_WORK / d).is_dir() for d in ("capstone-prefix/lib64", "capstone-prefix/lib"))
     sys_cap = subprocess.run(["pkg-config", "--atleast-version=5", "capstone"],
                              capture_output=True).returncode == 0 if shutil.which("pkg-config") else False

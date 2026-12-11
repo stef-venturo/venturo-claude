@@ -16,6 +16,8 @@ OUT="${2:-$BW/out_$base}"
 for p in "$BW/venv/bin/python" "$BW/blutter/blutter.py"; do
   [ -e "$p" ] || { echo "setup Blutter tak lengkap: $p tak ada (jalankan setup-blutter.sh / set BLUTTER_WORK)"; exit 1; }
 done
+"$BW/venv/bin/python" -c 'import elftools, requests' 2>/dev/null \
+  || { echo "venv Blutter belum lengkap (pyelftools/requests tak ter-import): jalankan ulang setup-blutter.sh"; exit 1; }
 # capstone: prefix lokal (dibangun setup-blutter.sh) kalau ada, selain itu capstone sistem.
 # lib64 di kebanyakan Linux, lib di sebagian build & macOS.
 CAPLIB=""
