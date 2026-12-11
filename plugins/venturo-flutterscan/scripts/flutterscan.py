@@ -143,6 +143,8 @@ def _selfcheck() -> None:
     assert _obf(600) == [("low", NOT_OBF_TITLE)], _obf(600)
     assert _obf(0)[0][1].startswith("Kode Dart kemungkinan di-obfuscate"), _obf(0)
     assert _obf(5)[0][1] == "Status obfuscation Dart tak dapat dipastikan", _obf(5)
+    Fn = Findings(); apply_rules({}, {}, [], Fn)
+    assert not any(x["category"] == "MSTG-RESILIENCE-2" for x in Fn.items), "tanpa libapp.so jangan nilai obfuscation"
     ctl = {c["id"]: c for c in _controls({}, {"re_source": "strings", "readable_dart_pkgs": 0}, "low")}
     assert ctl["obfuscation"]["state"] == "present", "rp=0 -> obfuscation ada (kemungkinan)"
     ctl = {c["id"]: c for c in _controls({}, {"re_source": "strings", "readable_dart_pkgs": 600}, "low")}

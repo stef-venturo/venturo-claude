@@ -388,23 +388,25 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               detail=det, highlight=[rule, fname])
     # obfuscation dari jumlah nama paket Dart yang terbaca. Tool TIDAK boleh diam soal ini
     # (diam = menyesatkan: kebaca seolah "tak dicek").
-    rp = re_facts.get("readable_dart_pkgs", 0)
-    if rp >= 20:
-        F.add(A, "low", "confirmed", "MSTG-RESILIENCE-2", NOT_OBF_TITLE,
-              "libapp.so (string)", f"{rp} path package:*.dart terbaca jelas",
-              NOT_OBF_FIX, tags=["resilience"], why=NOT_OBF_WHY)
-    elif rp == 0:
-        F.add(A, "info", "confirmed", "MSTG-RESILIENCE-2",
-              "Kode Dart kemungkinan di-obfuscate (nama paket tak terbaca)",
-              "libapp.so (string)", "0 path package:*.dart terbaca",
-              "Pertahankan bila disengaja.", tags=["resilience"], positive=True,
-              why="Nama paket Dart tak muncul di string → indikasi --obfuscate (perlu konfirmasi dari konfigurasi build).")
-    else:
-        F.add(A, "info", "needs-dynamic", "MSTG-RESILIENCE-2",
-              "Status obfuscation Dart tak dapat dipastikan",
-              "libapp.so", f"hanya {rp} path package:*.dart terbaca (ambigu)",
-              "Pastikan di konfigurasi build rilis: `flutter build apk --obfuscate --split-debug-info=<folder>`.", tags=["resilience"],
-              why="Sinyal string ambigu → jangan diasumsikan aman maupun tidak.")
+    # tanpa libapp.so (build debug / native) kode Dart tak terbaca -> jangan menilai obfuscation
+    if re_facts:
+        rp = re_facts.get("readable_dart_pkgs", 0)
+        if rp >= 20:
+            F.add(A, "low", "confirmed", "MSTG-RESILIENCE-2", NOT_OBF_TITLE,
+                  "libapp.so (string)", f"{rp} path package:*.dart terbaca jelas",
+                  NOT_OBF_FIX, tags=["resilience"], why=NOT_OBF_WHY)
+        elif rp == 0:
+            F.add(A, "info", "confirmed", "MSTG-RESILIENCE-2",
+                  "Kode Dart kemungkinan di-obfuscate (nama paket tak terbaca)",
+                  "libapp.so (string)", "0 path package:*.dart terbaca",
+                  "Pertahankan bila disengaja.", tags=["resilience"], positive=True,
+                  why="Nama paket Dart tak muncul di string → indikasi --obfuscate (perlu konfirmasi dari konfigurasi build).")
+        else:
+            F.add(A, "info", "needs-dynamic", "MSTG-RESILIENCE-2",
+                  "Status obfuscation Dart tak dapat dipastikan",
+                  "libapp.so", f"hanya {rp} path package:*.dart terbaca (ambigu)",
+                  "Pastikan di konfigurasi build rilis: `flutter build apk --obfuscate --split-debug-info=<folder>`.", tags=["resilience"],
+                  why="Sinyal string ambigu → jangan diasumsikan aman maupun tidak.")
     if re_facts.get("aes_cbc") or re_facts.get("rsa_pkcs1"):
         # Token AES_CBC_PKCS7Padding / RSA_ECB_PKCS1Padding = nama enum cipher flutter_secure_storage
         # (default v9), BUKAN crypto buatan app. Dulu dicap high "AES/CBC tanpa MAC" -> alarm palsu

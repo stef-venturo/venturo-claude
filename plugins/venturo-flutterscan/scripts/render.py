@@ -209,9 +209,7 @@ def render(data):
     else:
         score_display, score_cap = str(raw_score), "Skor Keamanan"
     tools = ", ".join(scan.get("static_tools", []))
-    if t.get("flutter") and t.get("dart_version"):
-        platform = f"Flutter · Dart {t['dart_version']}"
-    elif t.get("flutter"):
+    if t.get("flutter"):
         platform = "Flutter"
     else:
         platform = "Native (non-Flutter)"
@@ -500,7 +498,7 @@ Temuan positif &amp; info = 0. Skor adalah panduan, bukan vonis — baca temuann
 def _selfcheck():
     data = {
         "target": {"app_name": "T", "package": "x.y", "version_name": "1", "flutter": True,
-                   "dart_version": "3.10.8", "min_sdk": 24, "target_sdk": 36},
+                   "min_sdk": 24, "target_sdk": 36},
         "scan": {"static_tools": ["androguard", "libapp-strings"], "timestamp": "now"},
         "summary": {"score": 39, "counts": {"high": 1, "medium": 2, "low": 1, "info": 1}, "rasp": True},
         "context": {"level": "high", "signals": ["punya endpoint login/auth/token", "akses lokasi"]},
@@ -552,7 +550,7 @@ def _selfcheck():
     assert "diharapkan" in out, "expected-control tag missing"
     assert "aibox" not in out and "Lapisan AI" not in out and "uji dinamis</h2>" not in out, "AI/dynamic UI must be gone"
     assert masvs_url("MSTG-ARCH-2") is None, "ARCH should not link"
-    assert "Platform</span><span class=\"mv\">Flutter · Dart 3.10.8" in out, "platform meta wrong"
+    assert "Platform</span><span class=\"mv\">Flutter<" in out, "platform meta wrong"
     # notice: native → banner kuat; flutter rilis → tak ada banner; tanpa libapp.so → banner jujur
     nat = render({**data, "target": {**data["target"], "flutter": False},
                   "summary": {**data["summary"], "in_scope": False, "score": None}})
