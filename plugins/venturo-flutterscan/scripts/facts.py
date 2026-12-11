@@ -504,17 +504,34 @@ def _ascii_strings(data: bytes, minlen: int = 6) -> str:
     return "\n".join(out)
 
 
+# Batas ekstraksi APK (anti zip bomb). Ukuran asli dari header zip (zipfile berhenti di
+# file_size saat membaca, jadi header yang bohong tak bisa melewatinya). Data 11 Des: APK
+# terbesar di 12 app uji = 299 MB total, 112 MB satu file -> batas ini jauh di atas APK normal.
+MAX_UNPACKED_BYTES = 2 * 1024**3
+MAX_ENTRIES = 100_000
+MAX_LIBAPP_BYTES = 512 * 1024**2
+
+
+def _check_unpack_size(z: zipfile.ZipFile) -> None:
+    infos = z.infolist()
+    total = sum(i.file_size for i in infos)
+    if len(infos) > MAX_ENTRIES or total > MAX_UNPACKED_BYTES:
+        raise ValueError(f"APK terlalu besar untuk diekstrak ({len(infos)} file, {total // 2**20} MB; "
+                         f"batas {MAX_ENTRIES} file / {MAX_UNPACKED_BYTES // 2**20} MB)")
+
+
 def _read_libapp(apk_path: str) -> bytes:
     """Byte libapp.so dari APK (pilih arm64 dulu, lalu ABI apa pun)."""
     try:
         with zipfile.ZipFile(apk_path) as z:
             cands = [n for n in z.namelist() if n.endswith("/libapp.so") and "/lib/" in "/" + n]
-            for pref in ("arm64-v8a", "x86_64", "armeabi-v7a"):
-                for n in cands:
-                    if pref in n:
-                        return z.read(n)
-            if cands:
-                return z.read(cands[0])
+            ordered = [n for pref in ("arm64-v8a", "x86_64", "armeabi-v7a") for n in cands if pref in n] + cands
+            for n in ordered[:1]:
+                if z.getinfo(n).file_size > MAX_LIBAPP_BYTES:
+                    print(f"  (libapp.so {z.getinfo(n).file_size // 2**20} MB melebihi batas "
+                          f"{MAX_LIBAPP_BYTES // 2**20} MB, analisis string Dart dilewati)", file=sys.stderr)
+                    return b""
+                return z.read(n)
     except (OSError, zipfile.BadZipFile, KeyError):
         pass
     return b""
@@ -534,10 +551,15 @@ def mine_strings(apk_path: str) -> dict:
     return facts
 
 
+class GitleaksSkipped(Exception):
+    """Scan secret APK tidak selesai. Pemanggil WAJIB menandai status ran=False (bukan "0 secret")."""
+
+
 def run_gitleaks(apk_path: str, gitleaks_bin: str) -> list[dict]:
     try:
         with tempfile.TemporaryDirectory() as d:
             with zipfile.ZipFile(apk_path) as z:
+                _check_unpack_size(z)
                 z.extractall(d)
             out = Path(d) / "gl.json"
             subprocess.run([gitleaks_bin, "detect", "--source", d, "--no-git",
@@ -545,11 +567,14 @@ def run_gitleaks(apk_path: str, gitleaks_bin: str) -> list[dict]:
                            capture_output=True, timeout=180)
             try:
                 return json.loads(out.read_text())
-            except Exception:
-                return []
-    except (subprocess.TimeoutExpired, OSError, zipfile.BadZipFile) as e:
-        print(f"  (gitleaks dilewati: {type(e).__name__}) — temuan lain tetap jalan", file=sys.stderr)
-        return []
+            except (OSError, ValueError) as e:
+                raise GitleaksSkipped(f"laporan gitleaks tak terbaca ({type(e).__name__})") from e
+    except ValueError as e:   # dari _check_unpack_size
+        raise GitleaksSkipped(str(e)) from e
+    except subprocess.TimeoutExpired as e:
+        raise GitleaksSkipped("gitleaks melewati batas waktu 180 dtk") from e
+    except (OSError, zipfile.BadZipFile) as e:
+        raise GitleaksSkipped(f"APK tak bisa diekstrak ({type(e).__name__})") from e
 
 
 _LOC_STREAM_RX = r"getPositionStream|onLocationChanged|requestLocationUpdates"

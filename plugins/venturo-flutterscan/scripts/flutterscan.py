@@ -12,7 +12,7 @@ import re
 from datetime import datetime, timezone
 
 from facts import (_facts_from_text, _loc_stream, _nsc_cleartext_domains, apk_facts, detect_security_libs, mine_blutter, mine_strings,
-                   parse_components, run_gitleaks, scan_backend_keys, scan_embedded_secrets)
+                   parse_components, run_gitleaks, GitleaksSkipped, scan_backend_keys, scan_embedded_secrets)
 from findings import CONF_FACTOR, DANGEROUS, HIGH_FLOOR, HIGH_SOFT_CAP, SEV_PENALTY, Findings, compute_score
 from rules import NOT_OBF_TITLE, _backend_key_findings, apply_rules
 
@@ -193,6 +193,25 @@ def _selfcheck() -> None:
     es = scan_embedded_secrets("x " + "AKIA" + "TESTFAKEKEY00000" + " y ghp_" + "a" * 36 + " z")
     assert {s["type"] for s in es} == {"AWS access key", "GitHub token"}, "embedded-secret match"
     assert scan_embedded_secrets("no secrets here, just AKIA short") == [], "no false secret match"
+    # Review atasan #3: zip bomb. Batas dikecilkan sementara; APK melebihi batas -> GitleaksSkipped
+    # (bukan [] diam-diam) dan libapp.so terlalu besar -> tak dibaca.
+    import tempfile as _tf, zipfile as _zf, facts as _facts
+    with _tf.TemporaryDirectory() as _d:
+        _apk = f"{_d}/bomb.apk"
+        with _zf.ZipFile(_apk, "w", _zf.ZIP_DEFLATED) as _z:
+            _z.writestr("lib/arm64-v8a/libapp.so", b"\0" * 5000)
+            _z.writestr("a.txt", b"\0" * 5000)
+        _old = (_facts.MAX_UNPACKED_BYTES, _facts.MAX_LIBAPP_BYTES)
+        try:
+            _facts.MAX_UNPACKED_BYTES, _facts.MAX_LIBAPP_BYTES = 6000, 4000
+            try:
+                run_gitleaks(_apk, "/bin/true"); raise AssertionError("zip bomb must raise GitleaksSkipped")
+            except GitleaksSkipped as e:
+                assert "terlalu besar" in str(e), e
+            assert _facts._read_libapp(_apk) == b"", "libapp.so over limit must not be read"
+        finally:
+            _facts.MAX_UNPACKED_BYTES, _facts.MAX_LIBAPP_BYTES = _old
+        assert len(_facts._read_libapp(_apk)) == 5000, "libapp.so within limit must be read"
     # FEI-95-1: key Supabase/JWT diklasifikasi; anon/publishable TIDAK boleh high (alarm palsu)
     import base64 as _b64
     def _jwt(role):  # JWT palsu dirakit runtime (tak ada token utuh di repo)
