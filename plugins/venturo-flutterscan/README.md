@@ -59,6 +59,8 @@ Blutter bisa memakan lebih dari 12 GB RAM di app besar, praktis hanya jalan di L
 di-compile per versi Dart, dan menjalankan fork pihak ketiga. Yang hilang hanya kepastian
 "kode di-obfuscate" (sekarang "kemungkinan" / "tak dapat dipastikan"). Flag lama `--full`,
 `-b`, `--force-blutter` keluar dengan pesan jelas.
+Kalau dulu sempat menjalankan `setup-blutter.sh`, folder `~/.venturo/blutter-work` (sekitar
+450 MB) tidak dipakai lagi dan boleh dihapus.
 
 Laporan juga tidak lagi memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
 daftar jalur dari APK tidak bisa diandalkan, dan laporan yang beredar tidak boleh jadi
