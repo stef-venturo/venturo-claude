@@ -12,6 +12,9 @@ JSON-nya, lalu mengarahkan user ke perbaikan nyata di source code mereka.
 
 Path script: `${CLAUDE_PLUGIN_ROOT}/scripts/` (dev checkout: dua tingkat di atas file ini).
 
+Semua yang kamu tulis ke user, termasuk kalimat status di antara perintah, pakai bahasa yang
+dipakai user.
+
 ## Aturan yang mengikat
 
 1. **Skor dan severity hanya dari mesin.** Jangan mengubah, membulatkan, atau menebak.
