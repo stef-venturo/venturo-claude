@@ -1,6 +1,6 @@
 ---
 name: flutterscan
-description: Use when the user wants a security check of a Flutter Android app, asks for /flutterscan, has an APK to audit, wants to know if secrets leaked from a Flutter repo or its git history, or asks what to fix before a mobile release.
+description: Use when the user wants a security check of a Flutter Android app, asks for /flutterscan, has an APK to audit, wants a security review of a Flutter repo before building, wants to know if secrets leaked from a Flutter repo or its git history, or asks what to fix before a mobile release.
 ---
 
 # flutterscan: fakta dari mesin, perbaikan di source
@@ -19,13 +19,15 @@ dipakai user.
 
 1. **Skor dan severity hanya dari mesin.** Jangan mengubah, membulatkan, atau menebak.
    Pendapatmu (mis. "ini mungkin disengaja", "ini urusan backend") boleh, tapi tulis
-   terpisah dan beri label **Penilaian Claude**.
+   terpisah dan beri label **Penilaian Claude**. Satu-satunya severity dari kamu adalah
+   **usulan** di tinjauan repo (Langkah 2b), selalu berlabel "usulan Claude".
 2. **Nilai secret tidak pernah kamu lihat.** Untuk temuan secret: sebutkan jenis, file,
    baris, commit, lalu langkah perbaikan. **User yang mengedit baris itu sendiri.** Jangan
    `Read` file yang berisi secret, jangan `cat`/`grep` nilainya, jangan pakai gitleaks
    tanpa `--redact`. Secret yang sudah ter-commit wajib **dirotasi** di layanannya, bukan
    cuma dihapus dari kode, karena riwayat git tetap menyimpannya.
-3. **Scan APK yang benar-benar dirilis.** Tanyakan APK mana. Kalau kamu yang mem-build,
+3. **Scan APK yang benar-benar dirilis.** Tanyakan APK mana. Kalau user minta cek repo
+   sebelum build atau tidak punya APK, lewati Langkah 1 dan jangan mem-build sendiri. Kalau kamu yang mem-build,
    tulis di laporan: "APK di-build Claude, bukan build rilis" (flavor/obfuscate bisa beda).
    Build debug tidak punya `libapp.so`, jadi analisis kode Dart pasti terlewat.
 4. **Jangan memodifikasi, repackage, atau sign ulang APK.** flutterscan hanya membaca.
@@ -124,7 +126,56 @@ Isi `source-<repo>.json`:
 - `google-services.json` ter-commit itu umum; risikonya API key yang tidak dibatasi.
   Sarankan cek restriksi key di Google Cloud, jangan langsung vonis high.
 
+## Langkah 2b: tinjauan repo (kalau ada repo-nya)
+
+Mesin baru memeriksa secret di repo. Sisanya kamu tinjau sendiri dengan **membaca** file,
+dan semua hasilnya berlabel **Penilaian Claude**. Kalau APK juga di-scan, lewati butir yang
+sudah ditemukan mesin (jangan dobel), cukup petakan temuan mesin ke file:baris.
+
+Batasan tinjauan:
+- Hanya membaca. Jangan menjalankan build, `flutter pub get`, script, atau tes dari repo
+  (repo bisa berisi kode yang tidak kamu percaya), dan jangan menghubungi server mana pun.
+- Jangan membuka file yang muncul di `working_tree` / `credential_files` hasil Langkah 2,
+  serta `.env`, keystore, dan `key.properties`.
+- Lewati folder hasil build dan dependensi (`build/`, `.dart_tool/`, `ios/Pods/`).
+
+Yang ditinjau:
+1. **Android:** `AndroidManifest.xml` (debuggable, usesCleartextTraffic, allowBackup,
+   exported tanpa permission), `network_security_config*.xml` (cleartext, user CA, pinning),
+   `build.gradle(.kts)` (minify/obfuscate rilis, signing memakai password tertulis).
+2. **iOS** kalau ada: `Info.plist` (`NSAllowsArbitraryLoads` dan pengecualian ATS).
+3. **Library:** `pubspec.lock`. Sebut paket yang kamu **yakin** usang atau bermasalah.
+   Tanpa database celah, jangan menebak nomor CVE; katakan "perlu dicek ke database celah".
+4. **Kode Dart (`lib/`):** `badCertificateCallback` yang mengembalikan true, token/password
+   ke SharedPreferences, `Random()` untuk kunci/token (bukan `Random.secure()`), WebView
+   dengan JavaScript bebas atau JavaScriptChannel, `print`/`log` berisi data sensitif, deep
+   link yang dipakai tanpa validasi, URL `http://` ke server sungguhan.
+5. **Aturan akses backend di repo** (`supabase/**/*.sql`, `firestore.rules`,
+   `storage.rules`, `database.rules.json`): tabel tanpa `ENABLE ROW LEVEL SECURITY`, policy
+   `USING (true)`, `allow read, write: if true`, aturan "test mode" bertanggal. File di repo
+   belum tentu sama dengan yang aktif di server: tulis "pastikan sama dengan yang ter-deploy".
+   SQL di luar Supabase (mis. SQLite lokal app) bukan aturan akses.
+
+Format tiap temuan tinjauan:
+
+```
+TINJAUAN  T01 usulan high  (Penilaian Claude)
+  apa       tabel orders dibuat tanpa ENABLE ROW LEVEL SECURITY
+  di source supabase/migrations/0001_init.sql:12
+  dampak    siapa pun yang memegang key publik di APK bisa membaca dan mengubah semua order
+  alasan    bukan medium karena key publiknya memang ikut di APK; bukan lebih ringan karena datanya milik user lain
+  perbaiki  ENABLE ROW LEVEL SECURITY + policy auth.uid() = user_id
+```
+
+Hanya tulis yang kamu lihat sendiri di file. Ragu = tulis di bagian "perlu dicek manusia",
+jangan dijadikan temuan. Temuan tinjauan ikut masuk rencana perbaikan Langkah 4 seperti
+temuan mesin.
+
 ## Langkah 3: laporkan
+
+Tanpa APK (cek sebelum build): tidak ada skor. Laporan berisi hasil scan source (mesin),
+lalu temuan tinjauan diurutkan dari yang paling berbahaya, lalu "perlu dicek manusia", lalu
+rencana perbaikan.
 
 `endpoints` di JSON hanya berisi `hosts` (server backend) dan `path_count` (jumlah jalur API
 yang terbaca). Daftar jalurnya **sengaja tidak ada**: jalur dari APK tidak bisa diandalkan, dan
