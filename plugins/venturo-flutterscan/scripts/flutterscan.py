@@ -233,7 +233,7 @@ def _selfcheck() -> None:
     F3 = Findings(); apply_rules({**facts, "providers": [{"name": sne, "grant": True, "permission": None},
                                                          {"name": "com.x.Own", "grant": True, "permission": None}]}, {}, [], F3)
     pv = {x["location"]: x for x in F3.items if x["category"] == "MSTG-PLATFORM-2"}
-    assert pv[sne]["severity"] == "medium" and "berurutan" in pv[sne]["why"], "library provider: medium + why"
+    assert pv[sne]["severity"] == "medium" and "berurutan" in pv[sne]["why"] and "Bukan high" in pv[sne]["why"], "library provider: medium + why"
     assert pv["com.x.Own"]["severity"] == "high", "app's own exported provider must stay high"
     # Widget layar depan polos -> low; receiver dgn action kustom tetap medium
     wblk = ('<receiver android:name="com.x.W" android:exported="true"><intent-filter>'
@@ -250,6 +250,9 @@ def _selfcheck() -> None:
     assert any(x["severity"] == "high" for x in F.items), "no high finding"
     assert any(x.get("why") for x in F.items if x["severity"] == "high"), "high finding lacks 'why'"
     assert all(x.get("impact") for x in F.items if x["severity"] in ("high", "medium")), "high/medium finding lacks 'impact'"
+    # 11 Des: alasan high/medium wajib format 3 arah ("Bukan <level lain>") supaya bisa dipertanggungjawabkan
+    lazy = [x["title"] for x in F.items if x["severity"] in ("high", "medium") and "Bukan " not in (x.get("why") or "")]
+    assert not lazy, f"why high/medium tanpa 'Bukan ...': {lazy}"
     # peredam noise + P3: framework/permission-guarded -> info, custom unguarded -> medium
     exp = {x["location"]: x["severity"] for x in F.items if x["category"] == "MSTG-PLATFORM-1"}
     assert exp.get("com.x.Evil") == "medium", "custom unguarded exported should be medium"

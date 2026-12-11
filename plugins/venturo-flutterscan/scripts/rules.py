@@ -27,10 +27,11 @@ LIB_PROVIDERS = {
     # berurutan (Cell<i64> next_id) -> mudah ditebak.
     "com.superlist.super_native_extensions.DataProvider": (
         "super_native_extensions (super_clipboard / super_drag_and_drop)",
-        "Severity medium (bukan high): kode library-nya hanya-baca (tidak bisa menulis/menghapus) dan hanya melayani "
-        "data yang sedang di-copy atau di-drag user, bukan database/file app. Tidak di-info-kan karena nomor alamatnya "
-        "berurutan (mudah ditebak) sehingga app lain bisa membaca isi tersebut tanpa izin, melewati batasan Android 10+ "
-        "yang biasanya melarang app di latar belakang membaca clipboard.",
+        "Severity medium: provider ini wajib dari library dan developer tidak bisa menutupnya tanpa membuang fitur. "
+        "Bukan high: kode library-nya hanya-baca (tidak bisa menulis/menghapus) dan hanya melayani data yang sedang "
+        "di-copy atau di-drag user, bukan database/file app. Bukan low: nomor alamatnya berurutan (mudah ditebak) "
+        "sehingga app lain bisa membaca isi tersebut tanpa izin, melewati batasan Android 10+ yang biasanya melarang "
+        "app di latar belakang membaca clipboard.",
         "App lain yang terpasang di HP bisa membaca isi yang sedang di-copy/di-drag lewat app ini (mis. teks, gambar). "
         "Tidak bisa mengubah atau menghapus data app.",
         "Provider ini wajib untuk fitur copy/drag library tersebut. Jangan taruh data sensitif (token, password, data "
@@ -84,8 +85,9 @@ def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
               "libapp.so (Dart/biner)", f"{len(secret)} key admin",
               "Cabut & rotasi key ini sekarang. Key admin hanya boleh di server/Edge Function, klien pakai anon/publishable.",
               cwe="CWE-798", tags=["secret"],
-              why="Severity high (suspected): sb_secret_ / JWT role=service_role melewati RLS (aturan akses per baris), "
-                  "jadi pemegangnya punya akses penuh ke database proyek.",
+              why=("Severity high (suspected): sb_secret_ / JWT role=service_role melewati RLS, jadi pemegangnya punya akses penuh ke database proyek. "
+                  "Bukan medium: key admin tidak boleh ada di klien sama sekali, jadi keberadaannya di APK sudah celah tanpa perlu bukti lain. "
+                  "Tetap suspected karena statik tidak bisa memastikan key masih aktif."),
               impact="Siapa pun yang mengunduh APK bisa membaca, mengubah, atau menghapus SEMUA data di database Supabase.",
               detail="\n".join(_label(k) for k in keys if k["kind"] == "secret"), highlight=secret)
     if token:
@@ -94,8 +96,9 @@ def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
               "libapp.so (Dart/biner)", f"{len(token)} JWT tanpa role anon/service_role",
               "Cek token ini dipakai untuk apa. Token akses jangan di-hardcode; ambil dari login/backend saat runtime.",
               cwe="CWE-798", tags=["secret"],
-              why="Severity medium (suspected): JWT di-hardcode bisa jadi token akses berumur panjang. "
-                  "Statik tidak bisa memastikan masih berlaku atau aksesnya apa.",
+              why=("Severity medium (suspected): JWT yang di-hardcode bisa jadi token akses berumur panjang. "
+                  "Bukan high: perannya tidak dikenal dan masa berlakunya tidak terlihat statik (bisa token uji yang sudah kedaluwarsa). "
+                  "Bukan low: kalau masih berlaku, siapa pun yang punya APK bisa memakai akses yang sama."),
               impact="Bila token masih berlaku, siapa pun bisa memakai akses yang sama dengan app ini ke API terkait.",
               detail="\n".join(_label(k) for k in keys if k["kind"] == "token"), highlight=token)
     if public:
@@ -130,13 +133,17 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(A, "high", "confirmed", "MSTG-NETWORK-2", "Lalu lintas HTTP polos diizinkan (bisa disadap)",
               "AndroidManifest (usesCleartextTraffic=true)", 'android:usesCleartextTraffic="true"',
               "Matikan cleartext; paksa HTTPS via network_security_config.", cwe="CWE-319", tags=["network"],
-              why="Severity high: trafik HTTP polos bisa disadap/diubah di jaringan (MITM).",
+              why=("Severity high: manifest mengizinkan HTTP polos untuk semua domain, jadi data bisa disadap atau diubah di jaringan (MITM). "
+                  "Bukan medium: terbukti dari konfigurasi (confirmed) dan berlaku global, bukan dugaan. "
+                  "Catatan: app yang sengaja untuk server lokal/LAN tetap terdampak saat dipakai di WiFi publik."),
               impact="Penyerang di WiFi/jaringan yang sama bisa membaca & mengubah data yang dikirim app (login, data pesanan) karena tidak terenkripsi.")
     elif ct_attr is None and 0 < tsdk < 28:
         F.add(A, "medium", "suspected", "MSTG-NETWORK-2", "HTTP polos mungkin diizinkan (default targetSdk<28)",
               "AndroidManifest", f"usesCleartextTraffic tak di-set & targetSdk={tsdk} → default mengizinkan cleartext",
               "Naikkan targetSdk ke >=28 atau set network_security_config yang melarang cleartext.", cwe="CWE-319", tags=["network"],
-              why="Severity medium: pada targetSdk<28, HTTP polos diizinkan secara default meski tak ditulis di manifest.",
+              why=("Severity medium: pada targetSdk<28 Android mengizinkan HTTP polos secara default. "
+                  "Bukan high: ini izin bawaan, belum tentu ada endpoint HTTP yang benar-benar dipakai. "
+                  "Bukan low: izinnya berlaku ke semua domain dan sering tidak disadari karena tidak tertulis di manifest."),
               impact="Bila ada endpoint HTTP, datanya terkirim tanpa enkripsi dan bisa disadap/diubah di jaringan yang sama.")
     elif ct_attr is None and tsdk == 0:   # P4: targetSdk tak terbaca → jangan diam, tandai konservatif
         F.add(A, "low", "needs-dynamic", "MSTG-NETWORK-2", "Status cleartext tak dapat dipastikan (targetSdk tak terbaca)",
@@ -148,26 +155,33 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(A, "high", "confirmed", "MSTG-CODE-2", "Aplikasi rilis masih dalam mode debug",
               "AndroidManifest (debuggable=true)", "android:debuggable=true",
               "Rilis dengan debuggable=false.", cwe="CWE-489", tags=["code"],
-              why="Severity high: build debuggable memungkinkan attach debugger & baca memori proses di device.",
+              why=("Severity high: build rilis yang debuggable memungkinkan debugger disambungkan untuk membaca memori dan mengubah perilaku app. "
+                  "Bukan medium: terbukti dari manifest (confirmed) dan tidak ada alasan sah untuk rilis debuggable."),
               impact="Siapa pun yang memegang HP (atau malware di HP itu) bisa menyambungkan debugger, membaca memori app, dan mengambil token/data saat app berjalan.")
     backup_attr = facts.get("allow_backup_attr")  # "true"/"false"/None(absen → default AKTIF)
     if backup_attr == "true":
         F.add(A, "medium", "confirmed", "MSTG-STORAGE-8", "Data app bisa di-backup & diekstrak (allowBackup aktif)",
               "AndroidManifest", 'android:allowBackup="true"',
               "Set allowBackup=false untuk data sensitif.", cwe="CWE-530", tags=["storage"],
-              why="Severity medium: data app bisa diekstrak via adb backup pada device tanpa root.",
+              why=("Severity medium: data privat app bisa ditarik lewat adb backup tanpa root. "
+                  "Bukan high: butuh akses fisik ke HP yang tidak terkunci dengan USB debugging aktif; app targetSdk 31+ "
+                  "data-nya tidak lagi ikut adb backup. Bukan low: di HP/app lama isi data privat (token, cache) bisa keluar utuh."),
               impact="Lewat `adb backup` (tanpa root), isi data app bisa ditarik ke komputer dan dibaca — termasuk data yang dikira privat.")
     elif backup_attr is None:
         F.add(A, "medium", "suspected", "MSTG-STORAGE-8", "allowBackup tidak di-set — default platform AKTIF",
               "AndroidManifest", "atribut android:allowBackup absen → default = true (backup aktif)",
               "Set android:allowBackup=\"false\" secara eksplisit untuk data sensitif.", cwe="CWE-530", tags=["storage"],
-              why="Severity medium: karena atribut tak di-set, Android mengaktifkan backup secara default — bukan berarti aman.",
+              why=("Severity medium: atribut tidak di-set, jadi Android mengaktifkan backup secara default. "
+                  "Bukan high: butuh akses fisik ke HP yang tidak terkunci dengan USB debugging aktif; app targetSdk 31+ "
+                  "data-nya tidak lagi ikut adb backup. Bukan low: default ini sering tidak disadari dan di HP/app lama data privat bisa keluar utuh."),
               impact="Dengan default aktif, isi data app tetap bisa ditarik via `adb backup` di device tanpa root. Sering terlewat justru karena tak kelihatan di manifest.")
     if facts.get("sig_v1") and not (facts.get("sig_v2") or facts.get("sig_v3")):
         F.add(A, "medium", "confirmed", "MSTG-CODE-1", "Tanda tangan APK lawas saja (v1) — rawan disisipi",
               "META-INF", "v1-only signing", "Aktifkan signing v2/v3, nonaktifkan v1.",
               cwe="CWE-693", tags=["integrity"],
-              why="Severity medium: v1-only rentan Janus (CVE-2017-13156) — APK bisa disisipi tanpa merusak tanda tangan.",
+              why=("Severity medium: tanda tangan v1 saja rentan Janus (CVE-2017-13156), APK bisa disisipi tanpa merusak tanda tangan. "
+                  "Bukan high: hanya berdampak di Android 5.0 sampai 8.0 yang belum ditambal, dan korban harus memasang APK palsu. "
+                  "Bukan low: begitu terpasang, kode sisipan berjalan sebagai app asli."),
               impact="APK bisa disisipi kode jahat tanpa merusak tanda tangannya (celah Janus), lalu dipasang ke korban seolah-olah aplikasi asli.")
     nsc = facts.get("nsc") or {}
     if nsc.get("trust_user_ca"):
@@ -175,7 +189,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               "network_security_config.xml", '<certificates src="user"/> di trust-anchors',
               "Hapus trust user-CA untuk koneksi sensitif; andalkan system CA + certificate pinning.",
               cwe="CWE-295", tags=["network"],
-              why="Severity medium: memercayai user-CA membuat sertifikat sadap yang dipasang di HP langsung diterima app.",
+              why=("Severity medium: app memercayai sertifikat yang dipasang pengguna, jadi trafik HTTPS bisa disadap lewat proxy. "
+                  "Bukan high: penyerang harus bisa memasang sertifikat di HP korban (akses fisik, MDM, atau membujuk korban). "
+                  "Bukan low: setelah itu seluruh trafik HTTPS app terbaca tanpa perlu membongkar app."),
               impact="Sertifikat proxy yang dipasang di HP (mis. untuk menyadap, atau oleh malware) akan dipercaya app — MITM & pembacaan trafik HTTPS jadi mudah tanpa perlu membongkar pinning.",
               detail=nsc.get("raw", ""), highlight=['src="user"'])
     if nsc.get("cleartext_permitted") and nsc_loopback_only:
@@ -189,7 +205,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(A, "high", "confirmed", "MSTG-NETWORK-2", "network_security_config mengizinkan HTTP polos",
               "network_security_config.xml", 'cleartextTrafficPermitted="true"',
               "Set cleartextTrafficPermitted=false; paksa HTTPS.", cwe="CWE-319", tags=["network"],
-              why="Severity high: konfigurasi ini membolehkan trafik HTTP tak terenkripsi untuk domain tertentu.",
+              why=("Severity high: network_security_config sengaja membuka HTTP polos ke server (global atau domain tertentu), terbukti dari konfigurasi. "
+                  "Bukan medium: ini keputusan eksplisit, bukan default, dan data ke domain itu lewat tanpa enkripsi. "
+                  "Izin yang hanya ke localhost dipisah jadi info."),
               impact="Untuk domain yang diizinkan, data app dikirim tanpa enkripsi — bisa dibaca/diubah siapa pun di jaringan yang sama.",
               detail=nsc.get("raw", ""), highlight=['cleartextTrafficPermitted="true"'])
     deeplinks = facts.get("deeplinks") or []
@@ -263,8 +281,10 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
             F.add(A, "medium", "suspected", "MSTG-PLATFORM-1", "Komponen app bisa dipanggil aplikasi lain",
                   comp, f"exported component{note}: {comp}",
                   "Set exported=false bila tak perlu; lindungi dengan permission.", cwe="CWE-926", tags=["platform"],
-                  why="Severity medium: komponen non-framework diekspor & tanpa permission → bisa dipicu aplikasi lain."
-                      + (" Terekspor secara implisit (mudah terlewat)." if implicit else ""),
+                  why=("Severity medium: komponen buatan app diekspor tanpa permission, jadi app lain bisa memanggilnya langsung. "
+                      "Bukan high: dampaknya tergantung apa yang dikerjakan komponen itu, yang tidak terlihat dari manifest. "
+                      "Bukan low: komponen kustom sering memproses data dari intent tanpa validasi."
+                      + (" Terekspor secara implisit (mudah terlewat)." if implicit else "")),
                   impact="Aplikasi lain (termasuk yang jahat) di HP yang sama bisa memanggil komponen ini langsung dan memicu aksinya tanpa melewati alur/izin normal app.",
                   detail=block, highlight=['exported="true"', comp])
     # P2: content provider ter-ekspor (akses data antar-app)
@@ -291,8 +311,12 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                   name, f"provider exported{' + grantUriPermissions' if pv.get('grant') else ''}, tanpa permission",
                   "Set exported=false; bila perlu berbagi, batasi dengan permission + path-permission & validasi URI.",
                   cwe="CWE-926", tags=["platform", "storage"],
-                  why=f"Severity {sev}: provider ter-ekspor tanpa permission → app lain bisa akses lewat ContentResolver"
-                      + (" + grantUriPermissions memperluas akses file sementara." if pv.get("grant") else "."),
+                  why=(("Severity high: provider buatan app diekspor tanpa permission dan dengan grantUriPermissions; app lain bisa "
+                       "membaca/menulis lewat ContentResolver dan mendapat akses file sementara. Bukan medium: provider adalah pintu "
+                       "langsung ke data app dan tidak ada penjaga sama sekali.") if pv.get("grant") else
+                      ("Severity medium: provider buatan app diekspor tanpa permission, app lain bisa query lewat ContentResolver. "
+                       "Bukan high: tanpa grantUriPermissions akses file tidak diberikan, dan isi yang terjangkau tergantung "
+                       "implementasi. Bukan low: provider adalah pintu langsung ke data app.")),
                   impact="Aplikasi lain bisa query/insert/delete lewat ContentResolver ke provider ini"
                          + (", dan grantUriPermissions bisa memberi akses file sementara ke data privat app." if pv.get("grant")
                             else ". Bila provider memetakan ke DB/file internal, datanya bisa bocor atau dimanipulasi."),
@@ -311,7 +335,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(A, "medium", "suspected", "MSTG-STORAGE-2", "Izin tulis penyimpanan bersama (usang & berisiko)",
               "AndroidManifest", "WRITE_EXTERNAL_STORAGE diminta",
               "Pindah ke scoped storage / penyimpanan internal; hapus bila tak perlu.", cwe="CWE-276", tags=["storage"],
-              why="Severity medium: akses tulis penyimpanan bersama = file app bisa dibaca/diubah app lain.",
+              why=("Severity medium: izin tulis penyimpanan bersama membuat file app di sana bisa dibaca atau diganti app lain. "
+                  "Bukan high: di Android 10+ (scoped storage) izin ini praktis tidak berlaku lagi, risikonya di HP lama. "
+                  "Bukan low: di HP lama file yang ditulis app bisa ditukar dengan file palsu sebelum dipakai."),
               impact="File yang app tulis di penyimpanan bersama bisa dibaca atau diubah aplikasi lain — termasuk diganti dengan file palsu sebelum app memakainya.",
               detail="\n".join(all_perms), highlight=["android.permission.WRITE_EXTERNAL_STORAGE"])
     if "firebase_database_url" in facts.get("res_keys", []):
@@ -331,7 +357,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(A, "medium", "suspected", "MSTG-PLATFORM-1", "API key Google tidak terbukti dibatasi",
               "resources.arsc (google_api_key)", "google_api_key hadir di resources",
               "Batasi API key (Application+API restrictions di Google Cloud).", cwe="CWE-312", tags=["config"],
-              why="Severity medium: key Firebase memang bundel di klien (bukan rahasia), tapi tanpa restriksi paket/SHA-1 bisa dipakai dari luar.",
+              why=("Severity medium: key Google/Firebase memang publik di klien, tapi tanpa batasan (paket+SHA-1, API tertentu) bisa dipakai dari luar. "
+                  "Bukan high: key ini tidak membuka data dengan sendirinya, data tetap dijaga Rules. "
+                  "Bukan low: penyalahgunaan bisa memakan kuota/biaya, dan statik tidak bisa melihat apakah key sudah dibatasi."),
               impact="Tanpa batasan paket+SHA, key ini bisa dipakai orang lain dari app/skrip mereka sendiri — membebani kuota atau menyalahgunakan layanan Google atas nama proyek ini (bisa jadi biaya).",
               detail="\n".join(f"{k} = (ada, nilai diredaksi)" for k in facts.get("res_keys", [])),
               highlight=["google_api_key"])
@@ -354,7 +382,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add("gitleaks", "medium", "suspected", "MSTG-STORAGE-1", f"Kemungkinan secret tertanam ({rule})",
               fname, f"gitleaks: {rule} (nilai diredaksi)",
               "Verifikasi; pindahkan secret ke backend / build-time config.", cwe="CWE-798", tags=["secret"],
-              why=f"Severity medium (suspected): gitleaks mencocokkan pola '{rule}' — perlu verifikasi apakah nilai asli rahasia atau token publik.",
+              why=(f"Severity medium (suspected): gitleaks mencocokkan pola '{rule}' di file APK. "
+                      "Bukan high: pola ini sering cocok dengan token publik (client id, key Firebase), perlu dilihat manusia. "
+                      "Bukan low: kalau ternyata rahasia sungguhan, siapa pun yang punya APK bisa mengambilnya."),
               impact="Kalau nilai yang tertangkap memang rahasia, siapa pun yang membongkar APK bisa memakainya untuk mengakses layanan terkait atas nama aplikasi.",
               detail=det, highlight=[rule, fname])
     # dari Blutter (RE)
@@ -420,7 +450,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               "libapp.so (Dart)", "transformasi RSA/ECB/PKCS1 terdeteksi",
               "Pakai RSA-OAEP (RSA/ECB/OAEPWithSHA-256) untuk enkripsi; untuk tanda tangan pakai RSASSA-PSS.",
               cwe="CWE-780", tags=["crypto"],
-              why="Severity medium (suspected): PKCS#1 v1.5 rawan serangan padding-oracle (Bleichenbacher) bila klien/server membocorkan selisih respons saat padding salah — perlu verifikasi apakah dipakai untuk enkripsi dan apakah oracle-nya ada.",
+              why=("Severity medium (suspected): RSA PKCS#1 v1.5 rawan padding-oracle (Bleichenbacher). "
+              "Bukan high: serangan butuh oracle, yaitu selisih respons saat padding salah, yang belum tentu ada. "
+              "Bukan low: kalau oracle ada, plaintext (mis. kunci sesi) bisa dipulihkan tanpa private key."),
               impact="Kalau RSA ini mengenkripsi data sensitif dan ada selisih respons saat padding salah, penyerang bisa memulihkan plaintext (mis. kunci sesi) tanpa tahu private key.",
               detail="\n".join(re_facts.get("raw_crypto", [])) or "RSA/ECB/PKCS1",
               highlight=["RSA/ECB/PKCS1"])
@@ -442,7 +474,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(B, "medium", "suspected", "MSTG-PLATFORM-1", "API key Google tertanam di snapshot Dart — tak terbukti dibatasi",
               "libapp.so (Dart)", f"{len(dart_keys)} key AIza… di object pool (tak terlihat di resources)",
               "Batasi API key (Application+API restrictions di Google Cloud).", cwe="CWE-312", tags=["config"],
-              why="Severity medium (suspected): key Google/Firebase memang bundel di klien, tapi tanpa restriksi paket/SHA-1 bisa dipakai dari luar; gitleaks sering melewatkan key yang terkubur di snapshot Dart.",
+              why=("Severity medium (suspected): key Google tertanam di kode Dart dan tidak terbukti dibatasi. "
+                  "Bukan high: key ini tidak membuka data dengan sendirinya, data tetap dijaga Rules. "
+                  "Bukan low: tanpa batasan paket/SHA-1 bisa dipakai dari luar (kuota/biaya), dan sering lolos review karena terkubur di libapp.so."),
               impact="Tanpa batasan paket+SHA, key ini bisa dipakai orang lain dari app/skrip mereka — membebani kuota atau menyalahgunakan layanan Google atas nama proyek ini (bisa jadi biaya).",
               detail="\n".join(masked),
               highlight=masked)
@@ -458,8 +492,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               "libapp.so (Dart/biner)", f"{len(secs)} secret: {', '.join(types)}",
               "Cabut & rotasi secret yang bocor; jangan hardcode di klien — pakai backend / secret manager.",
               cwe="CWE-798", tags=["secret"],
-              why="Severity high (suspected): pola secret berketepatan-tinggi (AWS/GitHub/Stripe/PEM) ada di string libapp.so. "
-                  "gitleaks melewati biner .so sehingga secret di snapshot Dart sering lolos review. Konfirmasi apakah nilainya aktif.",
+              why=("Severity high (suspected): pola secret berketepatan tinggi (AWS/GitHub/Stripe/PEM, prefiks khas) ada di libapp.so. "
+                  "Bukan medium: pola ini jarang salah, dan nilainya memberi akses langsung ke cloud/repo/pembayaran. "
+                  "Tetap suspected karena statik tidak bisa memastikan key masih aktif."),
               impact="Siapa pun yang mengunduh APK bisa menarik nilai ini (mis. `strings libapp.so`) dan memakainya untuk mengakses "
                      "sumber daya cloud/repo/pembayaran atas nama proyek — biaya atau kebocoran data.",
               detail="\n".join(masked_s),
@@ -485,7 +520,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                   "Backend HTTP polos tertanam — cek apakah benar melayani cleartext saat runtime",
                   "libapp.so (Dart)", "URL http polos: " + ", ".join(urls),
                   "Pindahkan backend ke HTTPS; hapus endpoint http.", cwe="CWE-319", tags=["network"],
-                  why="Severity high (needs-dynamic): cleartext TIDAK diblokir platform + ada URL http:// tertanam → komunikasi bisa tak terenkripsi; kepastian baru didapat saat server benar-benar dihubungi.",
+                  why=("Severity high (needs-dynamic): HTTP polos tidak diblokir platform dan ada URL http:// tertanam. "
+                      "Bukan medium: kalau server itu dipakai, login dan token lewat tanpa enkripsi. "
+                      "Tetap needs-dynamic karena statik tidak bisa memastikan URL itu benar-benar dihubungi."),
                   impact="Bila backend ini melayani cleartext, semua data (login, token) bisa disadap atau diubah penyerang di jaringan yang sama.",
                   detail="Endpoint http polos tertanam:\n" + "\n".join(f"  {u}" for u in urls),
                   highlight=urls)
@@ -543,7 +580,9 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
         F.add(B, "medium", "suspected", "MSTG-PLATFORM-3", "Lokasi dipantau terus-menerus / berpotensi di background",
               "Dart (getPositionStream/Timer/WorkManager)", "mekanisme polling lokasi terdeteksi",
               "Pastikan lokasi hanya saat fitur aktif; hentikan di lifecycle; hindari background tanpa izin.", tags=["privacy"],
-              why="Severity medium: pemantauan lokasi kontinu berisiko privasi & bisa jalan tanpa disadari pengguna.",
+              why=("Severity medium: pemantauan lokasi terus-menerus adalah data pribadi sensitif dan bisa jalan tanpa disadari. "
+                  "Bukan high: butuh izin lokasi dari user dan tidak otomatis terkirim keluar. "
+                  "Bukan low: riwayat lokasi bisa mengungkap rumah, kantor, dan kebiasaan pengguna."),
               impact="App bisa melacak posisi pengguna terus-menerus (bahkan saat tidak sedang dipakai) — risiko privasi dan boros baterai. Perlu dipastikan pelacakan berhenti saat fitur tidak aktif.",
               detail="\n".join(re_facts.get("raw_loc", [])) or "pola polling lokasi terdeteksi",
               highlight=["getPositionStream", "Timer.periodic", "WorkManager"])
@@ -556,8 +595,12 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               "komponen WebView terdeteksi" + (" + JavaScript diaktifkan" if js else ""),
               "Muat hanya konten tepercaya; batasi JS & navigasi; jangan expose bridge/JS-channel sensitif; aktifkan allowlist URL.",
               cwe="CWE-749", tags=["webview"],
-              why=f"Severity {sev}: WebView" + (" dengan JS aktif memperluas permukaan (XSS→jembatan native, konten jahat)." if js
-                   else " perlu dipastikan hanya memuat konten tepercaya."),
+              why=("Severity medium: WebView dengan JavaScript aktif memperluas permukaan serangan (XSS bisa menjangkau "
+                   "jembatan ke kode native). Bukan high: risiko nyata hanya bila WebView memuat konten yang bisa "
+                   "dipengaruhi penyerang atau membuka JavaScript channel, dan itu tidak terlihat statik. Bukan low: "
+                   "kalau kondisi itu ada, skrip jahat berjalan di dalam app.") if js else
+                  ("Severity low: WebView tanpa JavaScript hanya menampilkan konten. Bukan medium: tanpa JS, skrip "
+                   "jahat tidak bisa berjalan. Bukan info: tetap perlu dipastikan hanya memuat konten tepercaya."),
               impact=("Jika WebView memuat URL/konten yang bisa dipengaruhi penyerang dan JS aktif, skrip jahat bisa jalan di konteks app — "
                       "membaca data yang ditampilkan, atau menyalahgunakan JavaScript channel/bridge ke kode native." if js
                       else "Jika WebView memuat konten tak-tepercaya, pengguna bisa diarahkan ke halaman berbahaya di dalam app (phishing/clickjacking)."),
