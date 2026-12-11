@@ -294,6 +294,16 @@ def scan_backend_keys(txt: str) -> list[dict]:
     return out
 
 
+# Host contoh/placeholder (xxx.supabase.co, your-server.com) ikut ke build dari teks contoh atau
+# nilai default. Bukan server app -> jangan dilaporkan sebagai backend. Sengaja ketat: hanya
+# label yang isinya huruf x semua (>= 3) atau diawali "your".
+_PLACEHOLDER_LABEL = re.compile(r"^(?:x{3,}|your(?:[-_].*|project.*|server.*|domain.*|app.*))$", re.I)
+
+
+def _is_placeholder_host(host: str) -> bool:
+    return any(_PLACEHOLDER_LABEL.match(lbl) for lbl in host.split("."))
+
+
 def _facts_from_text(txt: str) -> dict:
     """Ekstraksi fakta berbasis-TEKS dari string mentah libapp.so (lihat mine_strings).
     Version-proof: tak bergantung versi Dart, tanpa decompile."""
@@ -308,7 +318,8 @@ def _facts_from_text(txt: str) -> dict:
                  "slf4j.org", "example.com", "example.org", "w3schools")
     host_rx = re.compile(rf"https?://([A-Za-z0-9][A-Za-z0-9.-]*\.{TLD})(?![A-Za-z])", re.I)
     hosts = sorted({h.lower() for h in host_rx.findall(txt)
-                    if "." in h and not any(b in h.lower() for b in HOST_BLOCK)})
+                    if "." in h and not any(b in h.lower() for b in HOST_BLOCK)
+                    and not _is_placeholder_host(h.lower())})
     # path API — baik berdiri sendiri ("/api/..") maupun di dalam URL penuh
     # ("http://host/api/.."). Sebelumnya hanya yang berdiri sendiri → URL penuh luput.
     ep_rx = re.compile(r'(?:https?://[A-Za-z0-9.:_-]+)?(/(?:v[0-9]|login|api|auth|user|oauth)[A-Za-z0-9/_{}.-]*)', re.I)
@@ -325,6 +336,7 @@ def _facts_from_text(txt: str) -> dict:
         # host tanpa titik selain localhost = teks petunjuk terjemahan (http://deine-server-ip), bukan URL
         "cleartext_urls": sorted({u for u in re.findall(r'http://[A-Za-z0-9.\-]+(?::\d{2,5})?', txt)
                                   if not any(b in u.lower() for b in DOC_BLOCK)
+                                  and not _is_placeholder_host(u[7:].split(":")[0].lower())
                                   and ("." in u[7:] or u[7:].split(":")[0] == "localhost")})[:10],
         # Token ber-garis-bawah = NAMA ENUM cipher flutter_secure_storage (Android), BUKAN kode
         # crypto app. v9 default CBC + RSA PKCS1; v10+ default GCM + OAEP. Nama enum yang tak

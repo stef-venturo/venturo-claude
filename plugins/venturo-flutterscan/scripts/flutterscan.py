@@ -143,6 +143,11 @@ def _selfcheck() -> None:
     assert _obf(600) == [("low", NOT_OBF_TITLE)], _obf(600)
     assert _obf(0)[0][1].startswith("Kode Dart kemungkinan di-obfuscate"), _obf(0)
     assert _obf(5)[0][1] == "Status obfuscation Dart tak dapat dipastikan", _obf(5)
+    # host placeholder bukan backend; host asli (termasuk yang mirip) tetap
+    ph = _facts_from_text("https://xxx.supabase.co https://your-server.com http://your-project.io "
+                          "https://abcxyz.supabase.co https://api.tokoku.id https://xbox.com")
+    assert ph["hosts"] == ["abcxyz.supabase.co", "api.tokoku.id", "xbox.com"], ph["hosts"]
+    assert ph["cleartext_urls"] == [], ph["cleartext_urls"]
     Fn = Findings(); apply_rules({}, {}, [], Fn)
     assert not any(x["category"] == "MSTG-RESILIENCE-2" for x in Fn.items), "tanpa libapp.so jangan nilai obfuscation"
     ctl = {c["id"]: c for c in _controls({}, {"re_source": "strings", "readable_dart_pkgs": 0}, "low")}
