@@ -120,6 +120,9 @@ def build(apk_path, facts, re_facts, F) -> dict:
         "endpoints": {"paths": re_facts.get("endpoints", []), "hosts": re_facts.get("hosts", []),
                       "source": re_facts.get("re_source")},
         "findings": F.items,
+        # aturan akses backend (Firebase Rules / Supabase RLS): tak terlihat statik, wajib dicek manusia
+        "must_check": [{"id": x["id"], "title": x["title"], "steps": x["must_check"]}
+                       for x in F.items if x.get("must_check")],
     }
 
 
@@ -170,6 +173,15 @@ def _selfcheck() -> None:
     assert not any(x["category"] == "MSTG-STORAGE-8" and x.get("positive") for x in F.items), "allowBackup true must NOT be positive"
     assert "MSTG-NETWORK-2" in cats, "cleartext rule missing"
     assert "MSTG-CRYPTO-2" in cats, "unauth-CBC rule missing"
+    # 11 Des: aturan akses backend = medium + wajib cek (bukan high), dan muncul di report["must_check"]
+    fdb = [x for x in F.items if "Database Firebase" in x["title"]]
+    assert fdb and fdb[0]["severity"] == "medium" and "Rules" in fdb[0]["must_check"], "firebase db: medium + must_check"
+    Fb = Findings(); apply_rules({}, {"re_source": "strings", "fb_buckets": ["x.appspot.com"]}, [], Fb)
+    rep = build("x.apk", {}, {"re_source": "strings"}, Fb)
+    assert [x["severity"] for x in Fb.items if "Firebase Storage" in x["title"]] == ["medium"], "bucket: medium, bukan high"
+    assert [m["title"] for m in rep["must_check"]] == ["Firebase Storage dipakai: WAJIB cek aturan aksesnya"], rep["must_check"]
+    import render as _rnd
+    assert "Wajib dicek: aturan akses backend" in _rnd.render(rep), "must_check block must render at top of HTML"
     rasp = [x for x in F.items if x["category"] == "MSTG-RESILIENCE-4"]
     assert rasp and rasp[0].get("positive") and "frida" in rasp[0]["why"].lower(), "RASP rule must mention instrumentation impact"
     # gap#1: deteksi lib keamanan native by-filename (fungsi murni)
@@ -194,9 +206,9 @@ def _selfcheck() -> None:
     assert all("…" in k["masked"] and "q" * 20 not in k["masked"] for k in bk), "backend key must be masked"
     assert scan_backend_keys('prefix only "sb_secret_" "sb_publishable_"') == [], "SDK prefix literal is not a key"
     Fk = Findings(); _backend_key_findings([k for k in bk if k["kind"] == "public"], "t", Fk)
-    assert [x["severity"] for x in Fk.items] == ["info"], "public key must be info, not high"
+    assert [x["severity"] for x in Fk.items] == ["medium"] and Fk.items[0].get("must_check"), "public key: medium + wajib cek RLS, bukan high"
     Fk = Findings(); _backend_key_findings(bk, "t", Fk)
-    assert sorted(x["severity"] for x in Fk.items) == ["high", "info", "medium"], "secret/token/public severities"
+    assert sorted(x["severity"] for x in Fk.items) == ["high", "medium", "medium"], "secret/token/public severities"
     # FEI-95-5 (AppFlowy): NSC cleartext cuma ke localhost -> info, bukan high
     lo = '<network-security-config><domain-config cleartextTrafficPermitted="true"><domain>127.0.0.1</domain><domain>localhost</domain></domain-config></network-security-config>'
     real = lo.replace("<domain>localhost</domain>", "<domain>api.x.id</domain>")

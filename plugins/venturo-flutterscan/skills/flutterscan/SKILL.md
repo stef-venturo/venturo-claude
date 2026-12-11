@@ -154,6 +154,20 @@ tepat di bawah baris Mode kalau salah satu ini ada di JSON:
 
 Kalau keduanya tidak ada, jangan tambahkan.
 
+Kalau JSON punya `must_check` (app memakai Firebase Storage/Database atau Supabase), tulis
+blok **"Wajib dicek: aturan akses backend"** tepat setelahnya, sebelum ringkasan. Satu butir
+per entri: judul + `steps` apa adanya. Lalu **tanya user**: "Sudah dicek di console? Hasilnya
+terbuka, aman, atau belum dicek?"
+- **terbuka** (mis. `allow read, write: if true`, tabel tanpa RLS): sebut temuan itu
+  **high (dikonfirmasi user)** di laporanmu dan taruh paling atas rencana perbaikan.
+- **aman**: tetap medium, tulis "sudah dicek user, aturan membatasi per user".
+- **belum dicek / tidak punya akses console**: tetap medium, ulangi bahwa ini wajib dicek
+  pemegang console. Jangan menebak dan jangan menurunkan.
+
+Kenaikan ke high hanya di laporanmu; JSON mesin tidak diubah. Jangan pernah mencoba
+mengakses bucket/database/tabel itu sendiri untuk "membuktikan" (itu menyentuh server
+orang lain); yang memastikan adalah pemilik console.
+
 Lalu satu kalimat ringkasan (skor, jumlah high/medium, tingkat yang dilewati), lalu:
 
 ```

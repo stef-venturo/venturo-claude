@@ -50,9 +50,31 @@ def _is_plain_widget(tag: str | None, block: str) -> bool:
 
 # ---------- aturan: fakta -> temuan ----------
 
+# Backend yang aksesnya diatur aturan di SERVER (Firebase Rules / Supabase RLS). Pengenal-nya
+# (URL, nama bucket, key publik) memang publik by design; bahayanya ada di aturan akses yang tak
+# terlihat dari APK. Keputusan 11 Des: medium + blok "Wajib dicek" di atas laporan;
+# naik ke high hanya bila developer mengonfirmasi aturannya terbuka (lihat SKILL Langkah 3).
+ACCESS_RULES_WHY = (
+    "Severity medium (perlu dicek): app ini memakai {svc}, dan pengenalnya memang publik (ada di setiap app "
+    "yang memakainya), jadi keberadaannya saja bukan celah. Bukan high: aman atau tidaknya ditentukan {rules} di "
+    "server, yang tidak terlihat dari APK; menaikkan semua app ke high membuat high kehilangan arti. Bukan info: "
+    "{rules} yang terbuka adalah salah satu sumber kebocoran data paling sering di app mobile dan dampaknya "
+    "seluruh data, jadi wajib dicek. Naik ke high bila developer memastikan aturannya terbuka.")
+MUST_CHECK_FIREBASE_STORAGE = (
+    "Firebase console > Storage > Rules. Bahaya bila ada `allow read, write: if true;` atau `if request.auth != null` "
+    "tanpa cek pemilik file. Aturan aman membatasi path per user (mis. `request.auth.uid == userId`).")
+MUST_CHECK_FIREBASE_DB = (
+    "Firebase console > Realtime Database (dan Firestore bila dipakai) > Rules. Bahaya bila `\".read\": true` / "
+    "`\".write\": true` atau `allow read, write: if true;`. Aturan aman membatasi data per user.")
+MUST_CHECK_SUPABASE = (
+    "Supabase dashboard > Authentication > Policies (atau Table Editor): pastikan RLS AKTIF di SEMUA tabel dan "
+    "policy-nya membatasi per user (mis. `auth.uid() = user_id`). Tabel tanpa RLS bisa dibaca siapa pun yang "
+    "memegang key publik.")
+
+
 def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
     """Key Supabase/JWT di snapshot Dart. Severity menurut jenis key, BUKAN sekadar ada:
-    anon/publishable memang dirancang tertanam di klien (high di sini = alarm palsu)."""
+    anon/publishable memang dirancang tertanam di klien (high = alarm palsu), tapi RLS wajib dicek (medium)."""
     def _of(kind): return [k["masked"] for k in keys if k["kind"] == kind]
     def _label(k): return f"{k['type']}" + (f" role={k['role']}" if k["role"] else "") + f": {k['masked']}"
     secret, public, token = _of("secret"), _of("public"), _of("token")
@@ -77,13 +99,13 @@ def _backend_key_findings(keys: list[dict], B: str, F: Findings) -> None:
               impact="Bila token masih berlaku, siapa pun bisa memakai akses yang sama dengan app ini ke API terkait.",
               detail="\n".join(_label(k) for k in keys if k["kind"] == "token"), highlight=token)
     if public:
-        F.add(B, "info", "suspected", "MSTG-STORAGE-1",
-              "Key publik Supabase (anon/publishable) tertanam di APK, wajar asal RLS aktif",
+        F.add(B, "medium", "needs-dynamic", "MSTG-STORAGE-1",
+              "Supabase dipakai (key publik di APK): WAJIB cek RLS",
               "libapp.so (Dart/biner)", f"{len(public)} key publik",
               "Pastikan Row Level Security aktif di SEMUA tabel dan policy-nya membatasi per user.",
               cwe="CWE-284", tags=["config"],
-              why="Severity info: key ini memang dirancang ada di app. Keamanannya bergantung pada RLS di server, "
-                  "yang tidak terlihat dari APK.",
+              why=ACCESS_RULES_WHY.format(svc="database Supabase", rules="RLS (Row Level Security)"),
+              must_check=MUST_CHECK_SUPABASE,
               impact="Bila ada tabel tanpa RLS, siapa pun yang memegang key ini bisa membaca/mengubah tabel tersebut.",
               detail="\n".join(_label(k) for k in keys if k["kind"] == "public"), highlight=public)
 
@@ -294,12 +316,13 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               detail="\n".join(all_perms), highlight=["android.permission.WRITE_EXTERNAL_STORAGE"])
     if "firebase_database_url" in facts.get("res_keys", []):
         url = facts.get("firebase_url") or ""
-        F.add(B if re_facts else A, "high", "needs-dynamic", "MSTG-NETWORK-1",
-              "Alamat database Firebase tertanam — aman tergantung aturan aksesnya", "resources / libapp.so",
+        F.add(B if re_facts else A, "medium", "needs-dynamic", "MSTG-NETWORK-1",
+              "Database Firebase dipakai: WAJIB cek aturan aksesnya", "resources / libapp.so",
               "firebase_database_url hadir" + (f": {url}" if url else ""),
               "Pastikan Security Rules tidak terbuka (bukan read/write: true). Verifikasi di konsol.",
               cwe="CWE-306", tags=["backend"],
-              why="Severity high (needs-dynamic): bila Security Rules terbuka, seluruh DB bisa dibaca/ditulis siapa saja yang punya URL ini — hanya bisa dipastikan saat runtime.",
+              why=ACCESS_RULES_WHY.format(svc="Realtime Database", rules="Security Rules"),
+              must_check=MUST_CHECK_FIREBASE_DB,
               impact="URL ini ada di dalam APK, jadi siapa pun bisa menemukannya. Kalau aturan aksesnya longgar (read/write: true), orang luar bisa membaca atau mengubah SELURUH isi database tanpa perlu login.",
               detail=f"resources.arsc:\n  firebase_database_url = {url or '(ada, nilai tidak terbaca)'}\n"
                      + "\n".join(f"  {k} = (ada)" for k in facts.get("res_keys", []) if k != "firebase_database_url"),
@@ -403,12 +426,13 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
               highlight=["RSA/ECB/PKCS1"])
     if re_facts.get("fb_buckets"):
         buckets = re_facts["fb_buckets"]
-        F.add(B, "high", "needs-dynamic", "MSTG-NETWORK-1",
-              "Bucket Firebase Storage tertanam — aman tergantung aturan aksesnya",
+        F.add(B, "medium", "needs-dynamic", "MSTG-NETWORK-1",
+              "Firebase Storage dipakai: WAJIB cek aturan aksesnya",
               "libapp.so (Dart)", "bucket: " + ", ".join(buckets),
               "Pastikan Storage Security Rules tidak terbuka (bukan allow read/write: if true). Verifikasi di konsol Firebase.",
               cwe="CWE-306", tags=["backend"],
-              why="Severity high (needs-dynamic): bila Storage Rules terbuka, semua objek di bucket bisa dibaca/ditulis siapa pun yang tahu nama bucket — hanya pasti saat runtime.",
+              why=ACCESS_RULES_WHY.format(svc="Storage", rules="Storage Rules"),
+              must_check=MUST_CHECK_FIREBASE_STORAGE,
               impact="Nama bucket ada di dalam APK sehingga mudah ditemukan. Kalau rules-nya longgar, orang luar bisa mengunduh atau menimpa seluruh file (dokumen, foto, backup) tanpa login.",
               detail="Firebase Storage bucket:\n" + "\n".join(f"  {b}" for b in buckets),
               highlight=buckets)

@@ -193,6 +193,8 @@ def print_summary(report: dict, paths: dict) -> None:
     print(f"\n  {report['target'].get('package', '?')}  |  {score_str}")
     print(f"  high {c['high']}  medium {c['medium']}  low {c['low']}  info {c['info']}"
           f"  |  baik {s.get('good', 0)}")
+    for m in report.get("must_check") or []:
+        print(f"  WAJIB CEK {m['id']}: {m['title']}")
     for k, p in paths.items():
         print(f"  {k:8}: {p}")
     if "html" in paths:

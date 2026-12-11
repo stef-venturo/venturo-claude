@@ -248,6 +248,13 @@ def render(data):
                    f'gitleaks diminta tapi tak jalan ({esc(gl.get("reason") or "alasan tak diketahui")}). '
                    'Temuan secret kosong karena scanner tak jalan — <b style="display:inline">BUKAN</b> berarti tak ada secret.</div>')
 
+    mc = data.get("must_check") or []
+    if mc:   # aturan akses backend: tak terlihat dari APK, dampaknya seluruh data -> tampil paling atas
+        notice += ('<div class="notice strong"><b>Wajib dicek: aturan akses backend.</b>'
+                   'Tidak bisa dilihat dari APK, tapi kalau terbuka seluruh data bisa diakses orang luar.<ul>'
+                   + "".join(f'<li><b style="display:inline">{esc(m["title"])}</b> ({esc(m["id"])}): {esc(m["steps"])}</li>'
+                             for m in mc) + '</ul></div>')
+
     pills = "".join(
         f'<button class="pill sev-{s}" data-f="{s}">'
         f'<b>{counts.get(s,0)}</b> {SEV_LABEL[s]}</button>'
