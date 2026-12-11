@@ -134,7 +134,8 @@ sudah ditemukan mesin (jangan dobel), cukup petakan temuan mesin ke file:baris.
 
 Batasan tinjauan:
 - Hanya membaca. Jangan menjalankan build, `flutter pub get`, script, atau tes dari repo
-  (repo bisa berisi kode yang tidak kamu percaya), dan jangan menghubungi server mana pun.
+  (repo bisa berisi kode yang tidak kamu percaya), dan jangan menghubungi server mana pun,
+  termasuk remote git: pakai ref lokal (`origin/main`), jangan `git fetch` / `ls-remote` / `pull`.
 - Jangan membuka file yang muncul di `working_tree` / `credential_files` hasil Langkah 2,
   serta `.env`, keystore, dan `key.properties`. Saat mencari pola dengan `grep -r`, keluarkan
   file itu **sebelum** dibaca (`--exclude=<nama>` / `--exclude-dir`), jangan menyaringnya
@@ -171,7 +172,7 @@ TINJAUAN  T01 usulan high  (Penilaian Claude)
 
 Kelima baris (`apa`, `di source`, `dampak`, `alasan`, `perbaiki`) wajib ada di tiap temuan.
 `alasan` wajib menyebut kenapa bukan satu tingkat di atas dan kenapa bukan satu tingkat di
-bawahnya. Hanya tulis yang kamu lihat sendiri di file. Ragu = tulis di bagian "perlu dicek manusia",
+bawahnya (skalanya hanya high / medium / low; untuk high cukup "bukan medium karena ..."). Hanya tulis yang kamu lihat sendiri di file. Ragu = tulis di bagian "perlu dicek manusia",
 jangan dijadikan temuan. Temuan tinjauan ikut masuk rencana perbaikan Langkah 4 seperti
 temuan mesin.
 
