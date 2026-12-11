@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import List
@@ -111,10 +112,20 @@ def main() -> int:
         and not args.no_prompt
         and sys.stdin.isatty()
     ):
-        return run_dynamic_wizard(
-            __file__,
-            nuclei_template=DEFAULT_NUCLEI_RULES if DEFAULT_NUCLEI_RULES.exists() else None,
-        )
+        if not sys.stdin.isatty():
+            print("Sesi live memerlukan terminal interaktif.", file=sys.stderr)
+            return 2
+        try:
+            return run_dynamic_wizard(
+                __file__,
+                nuclei_template=DEFAULT_NUCLEI_RULES if DEFAULT_NUCLEI_RULES.exists() else None,
+            )
+        except (EOFError, KeyboardInterrupt):
+            print("\nSesi live dibatalkan.", file=sys.stderr)
+            return 130
+        except (OSError, subprocess.TimeoutExpired):
+            print("Sesi live terhenti karena tool lokal gagal berjalan atau timeout.", file=sys.stderr)
+            return 1
 
     cfg: dict = {}
     if args.config:

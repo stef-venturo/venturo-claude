@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import lzma
 import os
 import platform
 import plistlib
@@ -14,17 +13,15 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from .agent_tools import ScopedAgentToolbox
 from .android_scanner import scan_apk
 from .axml_decoder import extract_apk_app_label
 from .common import ScanSummary
-from .dynamic_scanner import run_dynamic_scan
+from .dynamic_scanner import iter_captured_traffic, run_dynamic_scan
 from .ios_scanner import scan_ipa
 from .mitm_capture import normalize_domain_entry, url_in_scope
 from .progress import StepProgress
@@ -67,13 +64,7 @@ _NOISE_DOMAIN_SUFFIXES = (
     "example.invalid",
 )
 
-_ABI_TO_FRIDA_ARCH = {
-    "arm64-v8a": "arm64",
-    "armeabi-v7a": "arm",
-    "armeabi": "arm",
-    "x86_64": "x86_64",
-    "x86": "x86",
-}
+
 
 
 def find_android_sdk_tool(name: str) -> Optional[str]:
@@ -108,20 +99,6 @@ def find_android_sdk_tool(name: str) -> Optional[str]:
             if cand.is_file():
                 return str(cand)
     return None
-
-
-def map_abi_to_frida_arch(abi: str) -> str:
-    """Convert Android ro.product.cpu.abi value into Frida release architecture string."""
-    clean = (abi or "").strip().lower()
-    return _ABI_TO_FRIDA_ARCH.get(clean, "arm64" if "arm64" in clean else "x86_64" if "x86_64" in clean else "arm64")
-
-
-def frida_server_download_url(version: str, frida_arch: str) -> str:
-    clean_ver = version.strip().lstrip("v")
-    return (
-        f"https://github.com/frida/frida/releases/download/{clean_ver}/"
-        f"frida-server-{clean_ver}-android-{frida_arch}.xz"
-    )
 
 
 def inspect_avd_tag(avd_name: str, avd_home: Optional[Path] = None) -> str:
@@ -187,21 +164,6 @@ def _teardown_adb_transparent_proxy(adb_bin: str, proxy_port: int, rollback_cmds
         run_cmd(cmd, timeout=10)
     run_cmd([adb_bin, "shell", "settings", "put", "global", "http_proxy", ":0"], timeout=10)
     run_cmd([adb_bin, "reverse", "--remove", f"tcp:{proxy_port}"], timeout=10)
-
-
-def _find_active_macos_network_service() -> Optional[str]:
-    """Return the first active macOS networksetup service (e.g. Wi-Fi) for iOS Simulator proxy."""
-    rc, out, _ = run_cmd(["networksetup", "-listallnetworkservices"], timeout=10)
-    if rc != 0:
-        return None
-    services = [
-        ln.strip() for ln in out.splitlines()[1:]
-        if ln.strip() and not ln.strip().startswith("*")
-    ]
-    for preferred in ("Wi-Fi", "Ethernet", "USB 10/100/1000 LAN"):
-        if preferred in services:
-            return preferred
-    return services[0] if services else None
 
 
 def _ensure_mitm_ca_file(mitm_bin: str) -> Optional[Path]:
@@ -357,12 +319,15 @@ def discover_static_reports(anchor_file: str | Path) -> List[dict]:
     if not output_root.exists():
         return []
     found: List[dict] = []
-    paths = list((output_root / "findings").glob("*/*.json"))
+    paths = list(output_root.glob("*/report.json"))
+    paths += list((output_root / "findings").glob("*/*.json"))
     paths += list((output_root / "apps").glob("*/*/static/*/findings/*.json"))
     for json_path in sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
             continue
         plat = str(data.get("platform") or "").lower()
         if plat not in ("android", "ios"):
@@ -393,36 +358,21 @@ def is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
-def count_captured_jsonl(jsonl_path: Path) -> Tuple[int, int]:
-    """Return (total_lines, auth_lines) from captured mitmdump JSONL."""
-    if not jsonl_path.exists():
-        return 0, 0
-    total = 0
-    auth = 0
-    for line in jsonl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+def count_captured_jsonl(jsonl_path: Path, allowed_domains: List[str]) -> Tuple[int, int]:
+    """Use the same scope and input validation as the report engine."""
+    total = authenticated = 0
+    for record in iter_captured_traffic(jsonl_path, allowed_domains):
         total += 1
-        try:
-            if json.loads(line).get("has_auth"):
-                auth += 1
-        except json.JSONDecodeError:
-            pass
-    return total, auth
+        authenticated += record.get("has_auth") is True
+    return total, authenticated
 
 
 def _copy_scoped_traffic(source: Path, destination: Path, allowed_domains: List[str]) -> None:
     """Carry only in-scope records into a new session, with private file permissions."""
     fd = os.open(destination, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-    with source.open("r", encoding="utf-8", errors="replace") as incoming, os.fdopen(fd, "w", encoding="utf-8") as outgoing:
-        for line in incoming:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(record, dict) and url_in_scope(str(record.get("url") or ""), allowed_domains):
-                outgoing.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with os.fdopen(fd, "w", encoding="utf-8") as outgoing:
+        for record in iter_captured_traffic(source, allowed_domains):
+            outgoing.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def _prompt(
@@ -431,12 +381,7 @@ def _prompt(
     default: str = "",
 ) -> str:
     suffix = f" [{default}]" if default else ""
-    try:
-        ans = prompt_fn(f"{message}{suffix}: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        print("")
-        return default
-    return ans or default
+    return prompt_fn(f"{message}{suffix}: ").strip() or default
 
 
 def _prompt_yes_no(
@@ -455,7 +400,6 @@ def _prompt_yes_no(
 def _ensure_frida_server(
     adb_bin: str,
     frida_bin: str,
-    prompt_fn: Callable[[str], str],
 ) -> Tuple[bool, str]:
     """Ensure frida-server matches client version and is running as daemon on device."""
     rc_v, out_v, _ = run_cmd([frida_bin, "--version"], timeout=10)
@@ -474,39 +418,7 @@ def _ensure_frida_server(
         return True, f"frida-server {dev_ver or client_ver} sudah aktif (pid {out_pid.strip()})"
 
     if dev_ver != client_ver:
-        rc_abi, out_abi, _ = run_cmd([adb_bin, "shell", "getprop", "ro.product.cpu.abi"], timeout=8)
-        abi = out_abi.strip() if rc_abi == 0 else "arm64-v8a"
-        frida_arch = map_abi_to_frida_arch(abi)
-        url = frida_server_download_url(client_ver, frida_arch)
-        print(
-            f"  [!] frida-server di emulator ({dev_ver or 'belum ada'}) != frida client ({client_ver}, ABI {abi})."
-        )
-        if not _prompt_yes_no(
-            prompt_fn,
-            f"  Unduh & pasang otomatis frida-server {client_ver} ({frida_arch}) dari GitHub resmi?",
-            default_yes=True,
-        ):
-            return False, "Instalasi frida-server dibatalkan pengguna."
-
-        cache_dir = Path.home() / ".cache" / "flutter-sec-scanner" / "frida"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        raw_bin = cache_dir / f"frida-server-{client_ver}-android-{frida_arch}"
-        if not raw_bin.exists():
-            xz_path = cache_dir / f"{raw_bin.name}.xz"
-            print(f"  Mengunduh {url} ...")
-            try:
-                with urllib.request.urlopen(url, timeout=60) as resp:
-                    xz_path.write_bytes(resp.read())
-                raw_bin.write_bytes(lzma.decompress(xz_path.read_bytes()))
-                xz_path.unlink(missing_ok=True)
-            except Exception as exc:
-                return False, f"Gagal mengunduh/ekstrak frida-server: {exc}"
-
-        run_cmd([adb_bin, "shell", "pkill", "-f", "frida-server"], timeout=8)
-        rc_p, _, err_p = run_cmd([adb_bin, "push", str(raw_bin), "/data/local/tmp/frida-server"], timeout=60)
-        if rc_p != 0:
-            return False, f"Gagal adb push frida-server: {err_p.strip()}"
-        run_cmd([adb_bin, "shell", "chmod", "755", "/data/local/tmp/frida-server"], timeout=8)
+        return False, "frida-server lokal belum tersedia dengan versi yang sama seperti klien."
 
     # Start daemon cleanly
     run_cmd([adb_bin, "shell", "sh", "-c", "/data/local/tmp/frida-server -D >/dev/null 2>&1 &"], timeout=10)
@@ -543,50 +455,24 @@ def _boot_emulator_with_proxy(
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    deadline = time.time() + 120
-    run_cmd([adb_bin, "wait-for-device"], timeout=90)
-    while time.time() < deadline:
-        rc, out, _ = run_cmd([adb_bin, "shell", "getprop", "sys.boot_completed"], timeout=8)
-        if rc == 0 and out.strip() == "1":
-            return True, proc
-        time.sleep(2.0)
+    deadline = time.monotonic() + 120
+    command = [adb_bin, "shell", "getprop", "sys.boot_completed"]
+    while (remaining := deadline - time.monotonic()) > 0:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            print(f"  [!] Emulator berhenti sebelum selesai boot (exit {exit_code}).")
+            return False, proc
+        try:
+            rc, out, _ = run_cmd(command, timeout=min(8, remaining))
+        except subprocess.TimeoutExpired:
+            # ADB may be reachable before Android can answer shell commands.
+            pass
+        else:
+            if rc == 0 and out.strip() == "1":
+                return True, proc
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    print("  [!] Emulator belum selesai boot dalam 120 detik. Periksa layar emulator dan status ADB.")
     return False, proc
-
-
-def _extract_auth_credentials_set(jsonl_path: Path) -> set[str]:
-    """Collect distinct non-empty Authorization / Cookie credentials from captured JSONL."""
-    creds: set[str] = set()
-    if not jsonl_path.exists():
-        return creds
-    try:
-        for line in jsonl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            auth = str(rec.get("authorization") or "").strip()
-            cookie = str(rec.get("cookie") or "").strip()
-            if auth:
-                creds.add(auth)
-            elif cookie:
-                creds.add(f"Cookie: {cookie}")
-            else:
-                for header, value in (rec.get("req_headers") or {}).items():
-                    if header.lower() in ("x-access-token", "x-auth-token", "x-api-key") and str(value).strip():
-                        creds.add(f"{header}: {str(value).strip()}")
-    except OSError:
-        pass
-    return creds
-
-
-def _pick_distinct_user_token(jsonl_path: Path, exclude_creds: set[str]) -> Optional[str]:
-    """Return the first credential in jsonl_path not already present in exclude_creds."""
-    for cred in sorted(_extract_auth_credentials_set(jsonl_path)):
-        if cred not in exclude_creds:
-            return cred
-    return None
 
 
 def _drain_frida_queue(
@@ -620,7 +506,7 @@ def _capture_ios_profile(xcrun_bin, package_name, allowed_domains, out_jsonl, pr
             except Exception:
                 errors.append("Koneksi perekam HTTP terputus. Rekaman yang sudah tersimpan tetap tersedia.")
                 return
-            total, auth = count_captured_jsonl(out_jsonl)
+            total, auth = count_captured_jsonl(out_jsonl, allowed_domains)
             print(f"\r  Trafik dalam scope terekam: {total} request ({auth} has_auth) — tekan ENTER jika selesai...", end="", flush=True)
             stop.wait(1)
 
@@ -646,8 +532,6 @@ def _capture_ios_profile(xcrun_bin, package_name, allowed_domains, out_jsonl, pr
         worker.start()
         try:
             prompt_fn("")
-        except (EOFError, KeyboardInterrupt):
-            pass
         finally:
             stop.set()
             worker.join()
@@ -656,7 +540,7 @@ def _capture_ios_profile(xcrun_bin, package_name, allowed_domains, out_jsonl, pr
             print("  [!] " + errors[0])
             return 1, None, None
         capture.poll()
-        if count_captured_jsonl(out_jsonl)[0] == 0:
+        if count_captured_jsonl(out_jsonl, allowed_domains)[0] == 0:
             print("  [!] Belum ada respons dalam scope. Buka menu yang mengambil data API, lalu rekam ulang.")
             return 1, None, None
         saved_logcat = None
@@ -696,8 +580,6 @@ def _capture_live_session(
     mitm_addon: Path,
     frida_bin: Optional[str],
     frida_script: Path,
-    maestro_bin: Optional[str],
-    default_maestro: Path,
     adb_bin: Optional[str],
     pull_adb_ok: bool,
     package_name: str,
@@ -712,7 +594,7 @@ def _capture_live_session(
     xcrun_bin: Optional[str] = None,
     ios_profile_ready: bool = False,
 ) -> Tuple[int, Optional[bool], Optional[Path]]:
-    """Run mitmdump + Frida (and optional logcat/Maestro) until user finishes exploration."""
+    """Run mitmdump + Frida (and optional logcat) until user finishes exploration."""
     if ios_profile_ready and xcrun_bin:
         return _capture_ios_profile(
             xcrun_bin, package_name, allowed_domains, out_jsonl, prompt_fn, explore_banner, logcat_out,
@@ -801,54 +683,44 @@ def _capture_live_session(
             _drain_frida_queue(frida_q, state, clear_line=False)
             time.sleep(0.25)
 
-        use_maestro = False
-        if maestro_bin and default_maestro.exists() and logcat_out is not None:
-            use_maestro = _prompt_yes_no(
-                prompt_fn,
-                "  Jalankan eksplorasi otomatis Maestro flow selain klik manual?",
-                default_yes=False,
-            )
+        while True:
+            print(explore_banner)
+            stop_evt = threading.Event()
 
-        if use_maestro and maestro_bin:
-            print(f"  Menjalankan Maestro flow: {default_maestro.name} ...")
-            run_cmd([maestro_bin, "test", "-e", f"APP_ID={package_name}", str(default_maestro)], timeout=180)
-        else:
-            while True:
-                print(explore_banner)
-                stop_evt = threading.Event()
+            def _status_ticker() -> None:
+                while not stop_evt.is_set():
+                    _drain_frida_queue(frida_q, state, clear_line=True)
+                    tot, auth_n = count_captured_jsonl(out_jsonl, allowed_domains)
+                    sys.stdout.write(
+                        f"\r  Trafik dalam scope terekam: {tot} request ({auth_n} has_auth) — tekan ENTER jika selesai..."
+                    )
+                    sys.stdout.flush()
+                    stop_evt.wait(1.0)
 
-                def _status_ticker() -> None:
-                    while not stop_evt.is_set():
-                        _drain_frida_queue(frida_q, state, clear_line=True)
-                        tot, auth_n = count_captured_jsonl(out_jsonl)
-                        sys.stdout.write(
-                            f"\r  Trafik dalam scope terekam: {tot} request ({auth_n} has_auth) — tekan ENTER jika selesai..."
-                        )
-                        sys.stdout.flush()
-                        stop_evt.wait(1.0)
+            ticker = threading.Thread(target=_status_ticker, daemon=True)
+            ticker.start()
+            try:
+                prompt_fn("")
+            finally:
+                stop_evt.set()
+                ticker.join(timeout=1.0)
+                _drain_frida_queue(frida_q, state, clear_line=False)
+                print("")
 
-                ticker = threading.Thread(target=_status_ticker, daemon=True)
-                ticker.start()
-                try:
-                    prompt_fn("")
-                except (EOFError, KeyboardInterrupt):
-                    pass
-                finally:
-                    stop_evt.set()
-                    ticker.join(timeout=1.0)
-                    _drain_frida_queue(frida_q, state, clear_line=False)
-                    print("")
+            tot, auth_n = count_captured_jsonl(out_jsonl, allowed_domains)
+            if warn_on_unauth and tot > 0 and auth_n == 0:
+                again = _prompt(
+                    prompt_fn,
+                    "  [!] Belum ada request terautentikasi (has_auth=0). Ketik 'k' untuk kembali login/eksplorasi, atau ENTER untuk lanjut",
+                    default="",
+                ).lower()
+                if again == "k":
+                    continue
+            break
 
-                tot, auth_n = count_captured_jsonl(out_jsonl)
-                if warn_on_unauth and tot > 0 and auth_n == 0:
-                    again = _prompt(
-                        prompt_fn,
-                        "  [!] Belum ada request terautentikasi (has_auth=0). Ketik 'k' untuk kembali login/eksplorasi, atau ENTER untuk lanjut",
-                        default="",
-                    ).lower()
-                    if again == "k":
-                        continue
-                break
+        if mitm_proc.poll() is not None:
+            print("  [!] Perekam HTTP berhenti sebelum eksplorasi selesai.")
+            return 1, None, None
 
         if target_platform == "ios" and xcrun_bin and logcat_out is not None:
             pkg_tail = package_name.split(".")[-1] or package_name
@@ -897,7 +769,7 @@ def _capture_live_session(
             except subprocess.TimeoutExpired:
                 mitm_proc.kill()
 
-    tot_cap, _ = count_captured_jsonl(out_jsonl)
+    tot_cap, _ = count_captured_jsonl(out_jsonl, allowed_domains)
     ssl_observed: Optional[bool] = None
     if state["ssl_override_seen"]:
         ssl_observed = True
@@ -998,6 +870,10 @@ def run_dynamic_wizard(
             target_platform = "ios"
 
     default_pkg = selected_static["package_name"] if selected_static else ""
+    if target_platform == "ios":
+        print("  Untuk Simulator, gunakan build .app yang kompatibel atau aplikasi yang sudah terpasang.")
+        print("  IPA untuk iPhone dapat dipakai sebagai referensi static. Siapkan aplikasi pada iPhone sebelum sesi live.")
+
     pkg_label = "  Bundle ID aplikasi iOS staging" if target_platform == "ios" else "  Package ID aplikasi staging"
     package_name = _prompt(prompt_fn, pkg_label, default=default_pkg)
     if not package_name:
@@ -1029,7 +905,7 @@ def run_dynamic_wizard(
         dom_ans = _prompt(
             prompt_fn,
             "  Pilih nomor domain STAGING/DEV (pisahkan koma) atau ketik domain langsung",
-            default="1",
+            default="",
         )
         parts = [p.strip() for p in dom_ans.split(",") if p.strip()]
         for p in parts:
@@ -1058,7 +934,6 @@ def run_dynamic_wizard(
     xcrun_bin = find_executable("xcrun") if target_platform == "ios" else None
     mitm_bin = find_executable("mitmdump")
     frida_bin = find_executable("frida")
-    maestro_bin = find_executable("maestro")
     proxy_port = 8080
     booted_emu_proc: Optional[subprocess.Popen] = None
 
@@ -1072,25 +947,6 @@ def run_dynamic_wizard(
 
     if missing_tools:
         print(f"  [!] Tool dynamic belum terpasang: {', '.join(missing_tools)}")
-        is_live_tty = prompt_fn is input and sys.stdin.isatty()
-        if _prompt_yes_no(
-            prompt_fn,
-            "  Download & pasang otomatis ke ~/.flutter-sec-scanner sekarang?",
-            default_yes=is_live_tty,
-        ):
-            from setup_tools import install_dynamic_tools
-
-            ok_inst, inst_notes = install_dynamic_tools(
-                need_adb=(target_platform == "android" and not adb_bin),
-                need_mitm=(not mitm_bin),
-                need_frida=(target_platform == "android" and not frida_bin),
-            )
-            for note in inst_notes:
-                print(f"    {'✓' if ok_inst else '[!]'} {note}")
-            adb_bin = find_android_sdk_tool("adb") if target_platform == "android" else None
-            mitm_bin = find_executable("mitmdump")
-            frida_bin = find_executable("frida")
-
     if target_platform == "android":
         if not adb_bin:
             print("  [!] adb tetap tidak ditemukan. Hanya analisis offline / file JSONL yang bisa dijalankan.")
@@ -1104,8 +960,7 @@ def run_dynamic_wizard(
     ios_sim_ready = False
     ios_profile_ready = False
     used_reverse_proxy = False
-    rollback_proxy_cmds: List[List[str]] = []
-    macos_proxy_service: Optional[str] = None
+    rollback_proxy_cmds: Optional[List[List[str]]] = None
 
     if target_platform == "ios":
         if not xcrun_bin:
@@ -1170,23 +1025,23 @@ def run_dynamic_wizard(
                             app_cand = Path(raw_app).expanduser().resolve()
                     if app_cand and _prompt_yes_no(prompt_fn, f"  Install {app_cand.name} ke iOS Simulator sekarang?", default_yes=True):
                         rc_si, _, err_si = run_cmd([xcrun_bin, "simctl", "install", "booted", str(app_cand)], timeout=90)
-                        print(f"  {'✓' if rc_si == 0 else '[!]'} {package_name} {'terpasang di Simulator' if rc_si == 0 else 'gagal install: ' + err_si.strip()}")
+                        if rc_si != 0:
+                            print(f"  [!] Instalasi build Simulator gagal: {err_si.strip()}")
+                            return 1
+                        rc_app, app_path, app_error = _get_ios_app_container(xcrun_bin, "booted", package_name)
+                    if rc_app != 0:
+                        print("  [!] Aplikasi dengan Bundle ID tersebut belum siap di Simulator. Periksa build .app yang dipilih.")
+                        return 1
+                    print(f"  ✓ {package_name} terpasang di Simulator")
                 else:
                     print(f"  ✓ {package_name} sudah terpasang di iOS Simulator")
 
             if ios_sim_ready:
-                rc_profile, profile_path = rc_app, app_path
-                if rc_profile != 0:
-                    rc_profile, profile_path, profile_error = _get_ios_app_container(xcrun_bin, "booted", package_name)
-                    if rc_profile == 124:
-                        print(f"  [!] {profile_error}")
-                        return 1
-                if rc_profile == 0:
-                    try:
-                        with (Path(profile_path.strip()) / "Info.plist").open("rb") as info:
-                            ios_profile_ready = "_dartVmService._tcp" in plistlib.load(info).get("NSBonjourServices", [])
-                    except (OSError, ValueError):
-                        pass
+                try:
+                    with (Path(app_path.strip()) / "Info.plist").open("rb") as info:
+                        ios_profile_ready = "_dartVmService._tcp" in plistlib.load(info).get("NSBonjourServices", [])
+                except (OSError, ValueError):
+                    pass
 
             if ios_sim_ready and mitm_bin and not ios_profile_ready:
                 ca_file = _ensure_mitm_ca_file(mitm_bin)
@@ -1197,20 +1052,6 @@ def run_dynamic_wizard(
                     )
                     if rc_ca == 0:
                         print("  ✓ Sertifikat CA mitmproxy otomatis dipasang ke iOS Simulator keychain")
-                svc_name = _find_active_macos_network_service()
-                if svc_name and _prompt_yes_no(
-                    prompt_fn,
-                    f"  [Opsional] Aktifkan proxy Wi-Fi macOS ({svc_name} -> 127.0.0.1:{proxy_port})? (kosong/N disarankan untuk Flutter; ON dapat mengganggu DNS/mDNSResponder & app Mac)",
-                    default_yes=False,
-                ):
-                    run_cmd(["networksetup", "-setwebproxy", svc_name, "127.0.0.1", str(proxy_port)], timeout=10)
-                    run_cmd(["networksetup", "-setsecurewebproxy", svc_name, "127.0.0.1", str(proxy_port)], timeout=10)
-                    run_cmd(["networksetup", "-setwebproxystate", svc_name, "on"], timeout=10)
-                    run_cmd(["networksetup", "-setsecurewebproxystate", svc_name, "on"], timeout=10)
-                    macos_proxy_service = svc_name
-                    print(f"  ✓ Proxy macOS ({svc_name}) aktif ke 127.0.0.1:{proxy_port}")
-                elif svc_name:
-                    print("  ✓ Proxy Wi-Fi macOS dilewati (memakai SIMCTL_CHILD_http_proxy per-proses agar DNS macOS tetap normal)")
     elif adb_bin:
         rc_d, out_d, _ = run_cmd([adb_bin, "devices"], timeout=10)
         connected = [
@@ -1270,11 +1111,6 @@ def run_dynamic_wizard(
                 pull_adb_ok = True
                 print("  ✓ adb root aktif")
 
-            if used_reverse_proxy:
-                rollback_proxy_cmds = _setup_adb_transparent_proxy(adb_bin, proxy_port, use_iptables=pull_adb_ok)
-                extra = " + iptables NAT root (Flutter Dart)" if rollback_proxy_cmds else ""
-                print(f"  ✓ Fallback adb reverse + global http_proxy 127.0.0.1:{proxy_port}{extra} siap (otomatis reset)")
-
             # Check app installed
             rc_pm, out_pm, _ = run_cmd([adb_bin, "shell", "pm", "list", "packages", package_name], timeout=10)
             if f"package:{package_name}" not in out_pm:
@@ -1294,11 +1130,11 @@ def run_dynamic_wizard(
                 print(f"  ✓ {package_name} sudah terpasang")
 
             if frida_bin and pull_adb_ok:
-                ok_frida, msg_frida = _ensure_frida_server(adb_bin, frida_bin, prompt_fn)
+                ok_frida, msg_frida = _ensure_frida_server(adb_bin, frida_bin)
                 print(f"  {'✓' if ok_frida else '[!]'} {msg_frida}")
 
     # ------------------------------------------------------------------
-    # STEP 3: Capture Trafik HTTPS (1 Terminal: mitmdump + Frida / Maestro)
+    # STEP 3: Capture Trafik HTTPS (1 Terminal: eksplorasi manual)
     # ------------------------------------------------------------------
     session = create_session(output_root, package_name, target_platform, "dynamic")
     dyn_root = session / "evidence"
@@ -1307,8 +1143,10 @@ def run_dynamic_wizard(
     config_path = session / "config" / "scope.json"
     print("\n[Step 3/4] Perekaman Trafik HTTPS & Eksplorasi Aplikasi")
     do_capture = True
+    can_capture = device_ready and bool(mitm_bin or ios_profile_ready)
+    previous_count = 0
     if prior_traffic:
-        prev_total, prev_auth = count_captured_jsonl(prior_traffic)
+        prev_total, prev_auth = count_captured_jsonl(prior_traffic, allowed_domains)
         print(f"  Rekaman sebelumnya ditemukan ({prev_total} request, {prev_auth} has_auth): {prior_traffic}")
         cap_choice = _prompt(
             prompt_fn,
@@ -1320,31 +1158,33 @@ def run_dynamic_wizard(
             do_capture = False
         elif cap_choice == "2":
             _copy_scoped_traffic(prior_traffic, traffic_jsonl, allowed_domains)
-    elif not ((mitm_bin or ios_profile_ready) and device_ready):
-        do_capture = False
+            previous_count, _ = count_captured_jsonl(traffic_jsonl, allowed_domains)
 
     frida_script = Path(anchor_file).resolve().parent / "dynamic_scripts" / "frida" / "flutter_ssl_and_storage.js"
     mitm_addon = Path(anchor_file).resolve().parent / "scanner" / "mitm_capture.py"
-    default_maestro = Path(anchor_file).resolve().parent / "dynamic_scripts" / "maestro" / "explore_staging.yaml"
     logcat_file = dyn_root / "runtime_log.txt"
     ssl_pinning_observed: Optional[bool] = None
     captured_logcat: Optional[Path] = logcat_file if logcat_file.is_file() else None
 
     try:
-        if do_capture and (mitm_bin or ios_profile_ready) and mitm_addon.exists():
+        if do_capture:
+            if not can_capture or (not ios_profile_ready and not mitm_addon.is_file()):
+                print("  [!] Sesi belum lengkap. Perangkat uji atau perekam HTTP belum siap.")
+                return 1
             if not ios_profile_ready and is_port_in_use(proxy_port):
-                print(f"  [!] Port {proxy_port} sedang dipakai proses lain. Gunakan port baru atau matikan mitmdump lama dulu.")
-                alt_port = _prompt(prompt_fn, "  Masukkan port proxy (atau ENTER untuk tetap coba)", default=str(proxy_port))
-                if alt_port.isdigit():
-                    proxy_port = int(alt_port)
+                print(f"  [!] Port {proxy_port} sudah dipakai. Bebaskan port lalu mulai ulang sesi.")
+                return 1
+
+            if adb_bin and used_reverse_proxy:
+                rollback_proxy_cmds = _setup_adb_transparent_proxy(adb_bin, proxy_port, use_iptables=pull_adb_ok)
+                extra = " + iptables NAT root (Flutter Dart)" if rollback_proxy_cmds else ""
+                print(f"  ✓ Fallback adb reverse + global http_proxy 127.0.0.1:{proxy_port}{extra} siap (otomatis reset)")
 
             cap_rc, ssl_pinning_observed, captured_logcat = _capture_live_session(
                 mitm_bin=mitm_bin,
                 mitm_addon=mitm_addon,
                 frida_bin=frida_bin,
                 frida_script=frida_script,
-                maestro_bin=maestro_bin,
-                default_maestro=default_maestro,
                 adb_bin=adb_bin,
                 pull_adb_ok=pull_adb_ok,
                 package_name=package_name,
@@ -1352,7 +1192,7 @@ def run_dynamic_wizard(
                 proxy_port=proxy_port,
                 out_jsonl=traffic_jsonl,
                 prompt_fn=prompt_fn,
-                explore_banner="\n  >> Silakan LOGIN & buka menu penting di device/simulator (Profil, Wallet, Order, Chat).",
+                explore_banner="\n  >> Perekaman aktif. Jelajahi sendiri halaman yang ingin diuji, lalu tekan ENTER saat selesai.",
                 warn_on_unauth=True,
                 logcat_out=logcat_file,
                 target_platform=target_platform,
@@ -1362,70 +1202,20 @@ def run_dynamic_wizard(
             if cap_rc != 0:
                 return cap_rc
 
-        # ------------------------------------------------------------------
-        # STEP 4: Jalankan Uji Keamanan, Cetak PDF, & Ekspor Stage-2 Context
-        # ------------------------------------------------------------------
-        print("\n[Step 4/4] Pengujian Keamanan, Cetak PDF & Persiapan Stage-2 MCP")
-        token_a = os.environ.get("SCAN_TOKEN_A", "").strip()
-        token_b = os.environ.get("SCAN_TOKEN_B", "").strip()
-        if not token_b:
-            _, existing_auth_count = count_captured_jsonl(traffic_jsonl)
-            if (mitm_bin or ios_profile_ready) and device_ready and existing_auth_count > 0:
-                tb_mode = _prompt(
-                    prompt_fn,
-                    "  Opsional Akun B (IDOR lintas user): [1=Rekam singkat sesi Akun B otomatis, 2=Paste Token manual, ENTER=Lewati]",
-                    default="",
-                )
-                if tb_mode == "1":
-                    user_b_jsonl = dyn_root / "traffic_user_b.jsonl"
-                    user_b_jsonl.unlink(missing_ok=True)
-                    exclude_creds = _extract_auth_credentials_set(traffic_jsonl)
-                    _capture_live_session(
-                        mitm_bin=mitm_bin,
-                        mitm_addon=mitm_addon,
-                        frida_bin=frida_bin,
-                        frida_script=frida_script,
-                        maestro_bin=None,
-                        default_maestro=default_maestro,
-                        adb_bin=adb_bin,
-                        pull_adb_ok=pull_adb_ok,
-                        package_name=package_name,
-                        allowed_domains=allowed_domains,
-                        proxy_port=proxy_port,
-                        out_jsonl=user_b_jsonl,
-                        prompt_fn=prompt_fn,
-                        explore_banner="\n  >> Silakan LOGIN memakai AKUN B di device/simulator (lalu tekan ENTER jika request Akun B sudah terekam).",
-                        warn_on_unauth=False,
-                        logcat_out=None,
-                        target_platform=target_platform,
-                        xcrun_bin=xcrun_bin,
-                        ios_profile_ready=ios_profile_ready,
-                    )
-                    picked_b = _pick_distinct_user_token(user_b_jsonl, exclude_creds)
-                    if picked_b:
-                        token_b = picked_b
-                        print("  ✓ Token Akun B berhasil diambil otomatis dari sesi rekaman ke-2.")
-                    else:
-                        print("  [!] Belum ditemukan token Akun B yang berbeda dari Akun A.")
-                elif tb_mode == "2":
-                    ans_tb = _prompt(prompt_fn, "  Masukkan Bearer Token / Cookie Akun B", default="")
-                    if ans_tb:
-                        token_b = ans_tb
-            else:
-                ans_tb = _prompt(
-                    prompt_fn,
-                    "  Opsional: masukkan Bearer Token Akun B untuk uji IDOR lintas user (ENTER untuk lewati)",
-                    default="",
-                )
-                if ans_tb:
-                    token_b = ans_tb
+        captured, authenticated = count_captured_jsonl(traffic_jsonl, allowed_domains)
+        if captured == 0 or (do_capture and captured <= previous_count):
+            message = "Belum ada request baru dalam scope." if do_capture else "Rekaman lama tidak berisi request dalam scope."
+            print(f"  [!] Sesi belum lengkap. {message}")
+            return 1
+
+        source = "live" if do_capture else "rekaman sebelumnya"
+        print(f"  Cakupan ({source}): {captured} request dalam scope, {authenticated} membawa kredensial.")
+        if authenticated == 0:
+            print("  [!] Cakupan terbatas: request setelah login belum terbukti.")
+
     finally:
-        if adb_bin and device_ready and used_reverse_proxy:
+        if adb_bin and rollback_proxy_cmds is not None:
             _teardown_adb_transparent_proxy(adb_bin, proxy_port, rollback_proxy_cmds)
-        if macos_proxy_service:
-            run_cmd(["networksetup", "-setwebproxystate", macos_proxy_service, "off"], timeout=10)
-            run_cmd(["networksetup", "-setsecurewebproxystate", macos_proxy_service, "off"], timeout=10)
-            print(f"  ✓ Proxy macOS ({macos_proxy_service}) dikembalikan ke OFF")
 
     resolved_app_name = (
         str(selected_static.get("app_name") or "").strip() if selected_static else ""
@@ -1451,6 +1241,7 @@ def run_dynamic_wizard(
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(cfg_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    print("\n[Step 4/4] Pengujian Keamanan, Cetak PDF")
     progress = StepProgress(enabled=True)
     summary: ScanSummary = run_dynamic_scan(
         allowed_domains=allowed_domains,
@@ -1461,8 +1252,8 @@ def run_dynamic_wizard(
         static_report_json=static_report_path,
         pull_adb_storage=(pull_adb_ok if target_platform == "android" else False),
         pull_ios_sim_storage=(ios_sim_ready if target_platform == "ios" else False),
-        token_a=token_a or None,
-        token_b=token_b or None,
+        token_a=os.environ.get("SCAN_TOKEN_A") or None,
+        token_b=os.environ.get("SCAN_TOKEN_B") or None,
         nuclei_template=nuclei_template,
         logcat_path=captured_logcat,
         ssl_pinning_observed=ssl_pinning_observed,
@@ -1476,25 +1267,11 @@ def run_dynamic_wizard(
         sum_reports = write_summary_reports(summary, summary_dir, generate_pdf=True)
         st.done(str(reports.get("pdf_engine") or "selesai"))
 
-    # Export sanitized Stage-2 context (0 raw secrets)
-    agent_ctx_path = session / "context" / "agent_context.json"
-    toolbox = ScopedAgentToolbox(
-        allowed_domains=allowed_domains,
-        package_name=package_name,
-        platform=target_platform,
-        static_report_json=static_report_path,
-        captured_jsonl=traffic_jsonl if traffic_jsonl.exists() else None,
-    )
-    agent_ctx_path.parent.mkdir(parents=True, exist_ok=True)
-    agent_ctx_path.write_text(
-        json.dumps(toolbox.dump_sanitized_context(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    record_session(output_root, session, summary, {
+    manifest = record_session(output_root, session, summary, {
         **{"findings_" + name: path for name, path in reports.items() if name != "pdf_engine"},
         **{"summary_" + name: path for name, path in sum_reports.items() if name != "pdf_engine"},
         "traffic": traffic_jsonl, "runtime_log": captured_logcat,
-        "config": config_path, "agent_context": agent_ctx_path,
+        "config": config_path,
     })
 
     counts = summary.counts_by_severity()
@@ -1503,14 +1280,10 @@ def run_dynamic_wizard(
         f"Temuan -> HIGH: {counts['HIGH']}, MEDIUM: {counts['MEDIUM']}, "
         f"LOW: {counts['LOW']}, INFO: {counts['INFO']}"
     )
+    print(f"Manifest sesi    : {manifest}")
     print(f"Config Tersimpan : {config_path}")
     print(f"PDF Temuan       : {reports.get('pdf') or reports.get('html')}")
     print(f"PDF Summary      : {sum_reports.get('pdf') or sum_reports.get('html')}")
-    print(f"Konteks Stage-2  : {agent_ctx_path} (ter-redaksi, aman untuk AI)")
-    print(
-        f"MCP Server Stage-2 siap dipakai: python3 {Path(anchor_file).resolve().parent / 'scanner_mcp.py'} -c {config_path}"
-    )
-
     prompt_reveal_output(reports, enabled=True)
     if device_ready and adb_bin:
         print(

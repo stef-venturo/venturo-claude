@@ -13,6 +13,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .common import Finding, ScanSummary, group_discovered_endpoints
 
@@ -24,6 +25,12 @@ def _app_display_name(summary: ScanSummary) -> str:
         or summary.package_name.strip()
         or "Aplikasi Mobile"
     )
+
+
+def _framework_display(summary: ScanSummary) -> str:
+    if summary.metadata.get("scan_mode") in ("http-coverage", "runtime-log"):
+        return summary.metadata.get("framework") or "Belum diketahui"
+    return "Flutter" if summary.is_flutter else "Native"
 
 
 def _classify_server_role(url: str) -> str:
@@ -563,6 +570,16 @@ def _dynamic_coverage_rows(summary: ScanSummary) -> List[Tuple[str, str]]:
         return rows
 
     cap_total = int(dyn_stats.get("captured_requests", 0) or 0)
+    if meta.get("scan_mode") == "http-coverage":
+        rows.extend([("Aplikasi", _app_display_name(summary)), ("Package", summary.package_name),
+                     ("Platform", "Android"), ("Versi aplikasi", summary.version or "Belum diketahui")])
+        if "scoped_connects" in dyn_stats:
+            rows.append(("Koneksi CONNECT ke domain", str(dyn_stats["scoped_connects"])))
+        if not cap_total:
+            rows.append(("Status sesi", "Cakupan HTTP belum terverifikasi."))
+        rows.append(("Trafik emulator dalam scope", f"{cap_total} request"))
+        rows.append(("Cakupan", "Penghitungan HTTP pasif. Keamanan endpoint dan autentikasi belum diuji."))
+        return rows
     cap_auth = int(dyn_stats.get("captured_auth_requests", 0) or 0)
     replayed = int(dyn_stats.get("auth_replay_requests", 0) or 0)
     has_token_a = bool(dyn_stats.get("has_token_a"))
@@ -628,8 +645,8 @@ def _grouped_url_inventory(urls: List[str]) -> Tuple[List[dict], str]:
     return grouped, label
 
 
-def _empty_scan_coverage_data(summary: ScanSummary) -> dict:
-    """Build consistent coverage & target details when a scan ends with 0 findings."""
+def _scan_coverage_data(summary: ScanSummary) -> dict:
+    """Build consistent coverage & target details for the findings report."""
     target_label = summary.package_name or (Path(summary.target_path).name if summary.target_path else "-")
     tools_text = ", ".join(summary.tools_used) if summary.tools_used else "-"
 
@@ -639,58 +656,74 @@ def _empty_scan_coverage_data(summary: ScanSummary) -> dict:
     if summary.tools_missing:
         rows.append(("Tools Belum Terpasang", ", ".join(summary.tools_missing)))
 
-    raw_urls = list(summary.discovered_urls or [])
-    grouped, count_label = _grouped_url_inventory(raw_urls)
-    max_urls = 25
-    return {
-        "rows": rows,
-        "urls": [item["label"] for item in grouped[:max_urls]],
-        "total_urls": len(grouped),
-        "count_label": count_label,
-        "extra_urls": max(0, len(grouped) - max_urls),
+    urls = set()
+    for url in summary.discovered_urls or []:
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.scheme and parsed.hostname:
+            host = parsed.netloc.rsplit("@", 1)[-1]
+            urls.add(parsed._replace(netloc=host, query="", fragment="").geturl())
+    def alphabetical_key(url: str) -> tuple[str, str, str]:
+        parsed = urlsplit(url)
+        return parsed.netloc.casefold(), parsed.path.casefold(), url
+
+    dart_summary = summary.metadata.get("blutter_summary") or summary.metadata.get("ios_dart_summary") or {}
+    def clean_paths(values: list[str]) -> set[str]:
+        return {
+            path.split("?", 1)[0].split("#", 1)[0]
+            for path in values
+            if isinstance(path, str) and path.startswith("/") and not path.startswith("//")
+        }
+
+    api_paths = clean_paths(dart_summary.get("api_paths") or [])
+    unclassified_paths = clean_paths(dart_summary.get("app_routes") or []) - api_paths
+    domains = {urlsplit(url).hostname for url in urls}
+    secrets = {
+        f"{finding.title} [{finding.severity}] — {finding.location}"
+        for finding in summary.findings
+        if finding.rule_id.startswith(("SEC-", "GITLEAKS:"))
     }
+
+    inventories = [
+        ("Domain yang terdeteksi", sorted(domains, key=str.casefold)),
+        ("Inventaris URL", sorted(urls, key=alphabetical_key)),
+        ("Path API relatif", sorted(api_paths, key=lambda path: (path.casefold(), path))),
+        ("Path lain (API atau navigasi, perlu verifikasi)", sorted(unclassified_paths, key=lambda path: (path.casefold(), path))),
+        ("Temuan API key & secret (nilai disamarkan)", sorted(secrets, key=str.casefold)),
+    ]
+    return {"rows": rows, "inventories": inventories}
 
 
 def _coverage_markdown_lines(summary: ScanSummary) -> List[str]:
-    cov = _empty_scan_coverage_data(summary)
+    cov = _scan_coverage_data(summary)
     out = ["## Ringkasan Cakupan & Target Pengujian"]
     for label, val in cov["rows"]:
         out.append(f"- **{label}:** {val}")
-    out.extend(["", f"### Endpoint / URL Dalam Scope ({cov['count_label']})"])
-    if cov["urls"]:
-        for u in cov["urls"]:
-            out.append(f"- `{u}`")
-        if cov["extra_urls"]:
-            out.append(f"- *(+{cov['extra_urls']} endpoint lainnya tersedia pada berkas JSON)*")
-    else:
-        out.append("- Belum ada URL dalam scope yang terekam pada sesi ini.")
+    for label, items in cov["inventories"]:
+        out.extend(["", f"### {label} ({len(items)})"])
+        out.extend([f"- `{item}`" for item in items] or ["- Tidak ada yang terdeteksi pada sesi ini."])
     return out
 
 
 def _coverage_html_section(summary: ScanSummary) -> str:
-    cov = _empty_scan_coverage_data(summary)
+    cov = _scan_coverage_data(summary)
     cov_rows_html = "".join(
         f"<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>" for k, v in cov["rows"]
     )
-    if cov["urls"]:
-        chips = "".join(f'<span class="mono-chip">{_esc(u)}</span>' for u in cov["urls"])
-        extra_note = (
-            f'<div class="evidence-line" style="margin-top:6px;">+{cov["extra_urls"]} endpoint lainnya tersedia pada berkas JSON.</div>'
-            if cov["extra_urls"]
-            else ""
-        )
-        urls_block_html = f'<div class="chip-wrap">{chips}</div>{extra_note}'
-    else:
-        urls_block_html = (
-            '<div class="evidence-line">Belum ada URL dalam scope yang terekam pada sesi ini.</div>'
-        )
+    inventory_sections = []
+    for label, values in cov["inventories"]:
+        items = "".join(f"<li><code>{_esc(value)}</code></li>" for value in values)
+        inventory_sections.append(f'<div class="sub-heading">{_esc(label)} ({len(values)})</div>')
+        inventory_sections.append(f"<ul>{items}</ul>" if items else "<p>Tidak ada yang terdeteksi pada sesi ini.</p>")
+    inventories_html = "".join(inventory_sections)
     return f"""
         <section class="section-card allow-split">
           <div class="section-head"><h2 class="section-title">Ringkasan Cakupan &amp; Target Pengujian</h2></div>
           <div class="section-body">
             <table class="detail-grid">{cov_rows_html}</table>
-            <div class="sub-heading">Endpoint / URL Dalam Scope ({_esc(cov['count_label'])})</div>
-            {urls_block_html}
+            {inventories_html}
           </div>
         </section>
     """
@@ -702,7 +735,7 @@ def render_markdown(summary: ScanSummary) -> str:
 
     app_display = _app_display_name(summary)
     platform_display = summary.platform.replace("dynamic-", "Dynamic ").upper()
-    framework_display = "Flutter" if summary.is_flutter else "Native"
+    framework_display = _framework_display(summary)
     sorted_findings = summary.sorted_findings()
 
     lines = [
@@ -720,7 +753,7 @@ def render_markdown(summary: ScanSummary) -> str:
             if summary.platform.startswith("dynamic-")
             else "Tidak ditemukan celah atau temuan keamanan pada pengujian ini."
         )
-        lines.extend(["", *_coverage_markdown_lines(summary)])
+        lines.append("")
     else:
         for idx, f in enumerate(sorted_findings, start=1):
             p_title, p_impact, p_action = _plain_finding_view(f)
@@ -748,8 +781,7 @@ def render_markdown(summary: ScanSummary) -> str:
                     ]
                 )
             lines.append("")
-        if summary.platform.startswith("dynamic-"):
-            lines.extend(_coverage_markdown_lines(summary))
+    lines.extend(_coverage_markdown_lines(summary))
 
     return "\n".join(lines)
 
@@ -819,7 +851,7 @@ def _wrap_html_document(
     now_date = datetime.now().strftime("%d %b %Y")
     app_title = _app_display_name(summary)
     platform_display = summary.platform.replace("dynamic-", "Dynamic ").upper()
-    framework_display = "Flutter" if summary.is_flutter else "Native"
+    framework_display = _framework_display(summary)
 
     return f"""<!DOCTYPE html>
 <html lang="id">
@@ -1365,14 +1397,14 @@ def _wrap_html_document(
   <script>
     (function() {{
       var pills = document.querySelectorAll('.f-pill');
-      var cards = document.querySelectorAll('.finding-card[data-sev]');
-      if (!pills.length || !cards.length) return;
+      var sections = document.querySelectorAll('[data-report-section]');
+      if (!pills.length || !sections.length) return;
       pills.forEach(function(p) {{
         p.addEventListener('click', function() {{
           var f = p.getAttribute('data-f');
           pills.forEach(function(x) {{ x.setAttribute('aria-pressed', x === p ? 'true' : 'false'); }});
-          cards.forEach(function(c) {{
-            c.style.display = (f === 'all' || c.getAttribute('data-sev') === f) ? '' : 'none';
+          sections.forEach(function(section) {{
+            section.hidden = f !== 'all' && section.getAttribute('data-report-section') !== f;
           }});
         }});
       }});
@@ -1469,19 +1501,7 @@ def render_html(summary: ScanSummary) -> str:
                 </article>
                 """
             )
-        filter_bar = f"""
-        <div class="filter-bar">
-          <span class="filter-lbl">Saring:</span>
-          <button type="button" class="f-pill" data-f="all" aria-pressed="true">Semua ({total_findings})</button>
-          <button type="button" class="f-pill" data-f="high" aria-pressed="false">Tinggi ({counts['HIGH']})</button>
-          <button type="button" class="f-pill" data-f="medium" aria-pressed="false">Sedang ({counts['MEDIUM']})</button>
-          <button type="button" class="f-pill" data-f="low" aria-pressed="false">Rendah ({counts['LOW']})</button>
-          <button type="button" class="f-pill" data-f="info" aria-pressed="false">Info ({counts['INFO']})</button>
-        </div>
-        """
-        findings_html = filter_bar + "\n".join(finding_cards)
-        if summary.platform.startswith("dynamic-"):
-            findings_html += _coverage_html_section(summary)
+        findings_html = "\n".join(finding_cards)
     else:
         verdict_title = (
             "Belum ada temuan pada pemeriksaan yang dijalankan."
@@ -1498,16 +1518,24 @@ def render_html(summary: ScanSummary) -> str:
           <div class="verdict-title">{_esc(verdict_title)}</div>
           <div class="verdict-desc">{_esc(verdict_desc)}</div>
         </div>
-        {_coverage_html_section(summary)}
         """
 
+    report_html = f"""
+    <div class="filter-bar" role="group" aria-label="Tampilan laporan">
+      <button type="button" class="f-pill" data-f="all" aria-pressed="true">Semua</button>
+      <button type="button" class="f-pill" data-f="findings" aria-pressed="false">Temuan</button>
+      <button type="button" class="f-pill" data-f="summary" aria-pressed="false">Summary</button>
+    </div>
+    <div data-report-section="findings">{findings_html}</div>
+    <div data-report-section="summary">{_coverage_html_section(summary)}</div>
+    """
     return _wrap_html_document(
         summary,
         doc_title="Laporan Temuan Keamanan",
         eyebrow="Laporan Temuan Keamanan Aplikasi",
         footer_label="Laporan Temuan Keamanan Aplikasi",
         strip_left=f"Daftar Temuan ({total_findings} Item)",
-        main_html=findings_html,
+        main_html=report_html,
     )
 
 
@@ -1524,7 +1552,7 @@ def render_summary_markdown(
     lines = [
         f"# Profil Keamanan & Lampiran Teknis — {app_display}",
         "",
-        f"- **Package:** `{summary.package_name or '-'}` (`{summary.platform.upper()}` / `{'Flutter' if summary.is_flutter else 'Native'}`)",
+        f"- **Package:** `{summary.package_name or '-'}` (`{summary.platform.upper()}` / `{_framework_display(summary)}`)",
         f"- **File Target:** `{Path(summary.target_path).name if summary.target_path else '-'}` | **Versi:** `{summary.version or '-'}` | **Waktu Uji:** {now_str}",
         f"- **Status Keamanan:** {profile['verdict']['label']} — {profile['verdict']['summary']}",
         f"- **Ringkasan Angka Temuan:** `Tinggi: {counts['HIGH']} | Sedang: {counts['MEDIUM']} | Rendah: {counts['LOW']} | Info: {counts['INFO']}` *(detail tiap temuan ada di laporan temuan terpisah)*",
@@ -1910,8 +1938,10 @@ def write_reports(
 
 
 def default_output_root(anchor_file: str | Path) -> Path:
-    """Keep runtime reports in the caller's workspace, outside the plugin."""
-    return Path.cwd() / "output"
+    """Store scan artifacts outside project repositories."""
+    root = Path.home() / ".venturo-flutter-security"
+    root.mkdir(mode=0o700, exist_ok=True)
+    return root
 
 
 def default_output_dir(

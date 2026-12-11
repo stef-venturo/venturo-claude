@@ -399,7 +399,7 @@ def scan_apk(
                                 masvs="MASVS-PLATFORM",
                                 location="AndroidManifest.xml",
                                 description=f"Decoder AXML menemui kendala: {exc}",
-                                recommendation="Coba ekstrak manifest menggunakan apktool.",
+                                recommendation="Periksa apakah APK dan manifest valid, lalu tinjau manifest secara manual.",
                             )
                         )
                 _analyze_network_security_configs(zf, names, summary, seen_keys)

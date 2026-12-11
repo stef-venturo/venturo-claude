@@ -406,7 +406,11 @@ def scan_ipa(
 
         with prog.step("Mengekstrak arsip IPA & cek App.framework") as st:
             with zipfile.ZipFile(ipa_path, "r") as zf:
-                zf.extractall(unpack_dir)
+                entries = zf.infolist()
+                # Reject oversized archives before writing any extracted files.
+                if len(entries) > 100_000 or sum(entry.file_size for entry in entries) > 4 * 1024**3:
+                    raise ValueError("IPA melebihi batas 100.000 entri atau 4 GiB setelah ekstraksi.")
+                zf.extractall(unpack_dir, entries)
 
             app_dirs = list((unpack_dir / "Payload").glob("*.app")) if (unpack_dir / "Payload").exists() else []
             if not app_dirs:

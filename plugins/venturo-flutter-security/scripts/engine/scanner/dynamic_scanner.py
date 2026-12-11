@@ -14,7 +14,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .axml_decoder import extract_apk_app_label
@@ -121,23 +121,35 @@ def _decode_jwt_claims(auth_header: str) -> Optional[dict]:
         return None
 
 
-def load_captured_traffic(jsonl_path: Path, allowed_domains: Iterable[str]) -> List[dict]:
-    records: List[dict] = []
-    if not jsonl_path.exists():
-        return records
-    for line in jsonl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        url = str(rec.get("url", ""))
-        if url and url_in_scope(url, allowed_domains):
-            records.append(rec)
-    return records
+def iter_captured_traffic(jsonl_path: Path, allowed_domains: Iterable[str]) -> Iterator[dict]:
+    try:
+        capture = jsonl_path.open(encoding="utf-8", errors="ignore")
+    except FileNotFoundError:
+        return
+    with capture:
+        for line in capture:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            url = rec.get("url")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            try:
+                in_scope = url_in_scope(url, allowed_domains)
+            except ValueError:
+                continue
+            if in_scope:
+                yield rec
 
+
+def load_captured_traffic(jsonl_path: Path, allowed_domains: Iterable[str]) -> List[dict]:
+    return list(iter_captured_traffic(jsonl_path, allowed_domains))
 
 def _iter_nested_kv(obj: Any, prefix: str = "") -> Iterable[Tuple[str, str]]:
     """Yield (key_path, string_value) pairs from nested plist/JSON structures."""
@@ -768,7 +780,7 @@ def run_dynamic_scan(
             captured = load_captured_traffic(captured_jsonl, allowed_domains)
             summary.tools_used.append("mitm-traffic-analyzer")
             dyn_stats["captured_requests"] = len(captured)
-            dyn_stats["captured_auth_requests"] = sum(1 for rec in captured if rec.get("has_auth"))
+            dyn_stats["captured_auth_requests"] = sum(rec.get("has_auth") is True for rec in captured)
             for rec in captured:
                 all_urls.add(str(rec.get("url", "")))
             st.done(f"{len(captured)} request dalam scope")
