@@ -1,6 +1,7 @@
 """Aturan: fakta (facts.py) -> temuan ber-kategori MASVS/MSTG + severity."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from facts import LOOPBACK_HOSTS
@@ -36,6 +37,15 @@ LIB_PROVIDERS = {
         "pribadi) ke clipboard/drag lewat library ini; bila fitur tak dipakai di Android, buang dependensinya.",
     ),
 }
+
+
+def _is_plain_widget(tag: str | None, block: str) -> bool:
+    """Receiver widget standar: punya meta-data android.appwidget.provider dan SEMUA action
+    di intent-filter-nya android.appwidget.action.*. Ada action lain -> bukan widget polos."""
+    if tag != "receiver" or "android.appwidget.provider" not in block:
+        return False
+    actions = re.findall(r'<action[^>]*android:name="([^"]+)"', block)
+    return bool(actions) and all(a.startswith("android.appwidget.action.") for a in actions)
 
 
 # ---------- aturan: fakta -> temuan ----------
@@ -214,6 +224,18 @@ def apply_rules(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) -
                   why="Severity info: ter-ekspor tapi hanya bisa dipicu pemegang permission → permukaan serangan terbatas.",
                   impact="Hanya aplikasi yang diberi permission ini yang bisa memanggil komponen. Risiko nyata hanya bila permission bukan signature/privileged sehingga app lain bisa mendapatkannya.",
                   detail=block, highlight=['exported="true"', "android:permission", comp])
+        elif _is_plain_widget(g.get("tag"), block):
+            F.add(A, "low", "suspected", "MSTG-PLATFORM-1", "Widget layar depan diekspor (wajib agar launcher bisa memakainya)",
+                  comp, f"receiver widget (APPWIDGET_UPDATE + android.appwidget.provider): {comp}",
+                  "Tidak perlu diubah. Bila class widget meng-override onReceive untuk aksi kustom, validasi aksi itu atau "
+                  "pindahkan ke PendingIntent eksplisit.", cwe="CWE-926", tags=["platform"],
+                  why="Severity low (bukan medium): receiver widget wajib diekspor supaya launcher bisa memanggilnya. "
+                      "APPWIDGET_UPDATE bukan broadcast yang dilindungi sistem, jadi app lain memang bisa memicunya, tapi "
+                      "efek bawaannya hanya menggambar ulang widget dari data app; datanya tampil di layar, tidak terkirim ke "
+                      "pemanggil. Tidak info karena handler kustom di onReceive (tak terlihat dari manifest) bisa ikut terpicu.",
+                  impact="App lain bisa memaksa widget refresh berulang (boros baterai). Risiko lebih besar hanya bila "
+                         "widget memproses aksi kustom dari intent tanpa validasi.",
+                  detail=block, highlight=['exported="true"', "APPWIDGET_UPDATE", comp])
         else:
             note = " (IMPLISIT: punya intent-filter, atribut exported tak di-set)" if implicit else ""
             F.add(A, "medium", "suspected", "MSTG-PLATFORM-1", "Komponen app bisa dipanggil aplikasi lain",

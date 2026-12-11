@@ -223,6 +223,17 @@ def _selfcheck() -> None:
     pv = {x["location"]: x for x in F3.items if x["category"] == "MSTG-PLATFORM-2"}
     assert pv[sne]["severity"] == "medium" and "berurutan" in pv[sne]["why"], "library provider: medium + why"
     assert pv["com.x.Own"]["severity"] == "high", "app's own exported provider must stay high"
+    # Widget layar depan polos -> low; receiver dgn action kustom tetap medium
+    wblk = ('<receiver android:name="com.x.W" android:exported="true"><intent-filter>'
+            '<action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>'
+            '<meta-data android:name="android.appwidget.provider" android:resource="@x"/></receiver>')
+    cblk = wblk.replace("com.x.W", "com.x.C").replace("</intent-filter>",
+            '<action android:name="com.x.DO_PAY"/></intent-filter>')
+    F4 = Findings(); apply_rules({**facts, "exported": ["com.x.W", "com.x.C"], "exported_xml": {"com.x.W": wblk, "com.x.C": cblk},
+                                  "exported_guard": {c: {"permission": None, "implicit": False, "tag": "receiver"} for c in ("com.x.W", "com.x.C")}},
+                                 {}, [], F4)
+    ex = {x["location"]: x["severity"] for x in F4.items if x["location"] in ("com.x.W", "com.x.C")}
+    assert ex == {"com.x.W": "low", "com.x.C": "medium"}, f"widget receiver severities: {ex}"
     assert "MSTG-CODE-1" in cats, "janus rule missing"
     assert any(x["severity"] == "high" for x in F.items), "no high finding"
     assert any(x.get("why") for x in F.items if x["severity"] == "high"), "high finding lacks 'why'"
