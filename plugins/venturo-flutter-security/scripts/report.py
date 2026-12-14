@@ -88,6 +88,8 @@ def summarize(path, analyze):
                           app_name=data.get("app_name"), version=data.get("version"),
                           scoped_connects=stats.get("scoped_connects"),
                           tls_client_failures=stats.get("tls_client_failures"),
+                          session_status=stats.get("session_status"),
+                          cleanup_warnings=stats.get("cleanup_warnings", []),
                           coverage="observed" if n else "unverified")
         auth_n = stats.get("captured_auth_requests")
         result["captured_auth_requests"] = auth_n if type(auth_n) is int and auth_n >= 0 else None
@@ -206,10 +208,8 @@ def capture_android_http(package, domain, device, startup_proxy=False, port=8080
                                capture_output=True, text=True, timeout=10)
     if installed.returncode or not installed.stdout.startswith("package:"):
         raise SystemExit("Aplikasi belum tersedia pada emulator pilihan.")
-    session = new_session()
     from scanner.common import ScanSummary
     from scanner.report_generator import write_reports
-
     from scanner.axml_decoder import extract_apk_app_label
     from scanner.common import format_app_version
     paths = [line.removeprefix("package:") for line in installed.stdout.splitlines()
@@ -241,6 +241,7 @@ def capture_android_http(package, domain, device, startup_proxy=False, port=8080
                                  version_code[1] if version_code else "")
     if framework == "Flutter" and not startup_proxy:
         raise SystemExit("Untuk Flutter, boot AVD dengan proxy lalu jalankan capture dengan --startup-proxy.")
+    session = new_session()
     stats = capture(adb, device, domain, session, startup_proxy=startup_proxy, port=port)
     summary = ScanSummary(platform="dynamic-android", target_path="", app_name=name or package, version=version,
                           package_name=package, is_flutter=framework == "Flutter")
@@ -299,7 +300,8 @@ def android_devices(device=None, port=8080):
     return {
         "devices": devices,
         "selected_device": selected,
-        f"host_port_{port}_accepting_connections": proxy_listener,
+        "proxy_listener": proxy_listener,
+        "proxy_port": port,
         "android_global_proxy_configured": global_proxy_configured,
     }
 

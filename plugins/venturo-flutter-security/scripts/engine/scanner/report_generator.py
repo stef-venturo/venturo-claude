@@ -577,8 +577,12 @@ def _dynamic_coverage_rows(summary: ScanSummary) -> List[Tuple[str, str]]:
             rows.append(("Koneksi CONNECT ke domain", str(dyn_stats["scoped_connects"])))
         if "tls_client_failures" in dyn_stats:
             rows.append(("Handshake TLS klien gagal dalam scope", str(dyn_stats["tls_client_failures"])))
+        if dyn_stats.get("session_status") == "interrupted":
+            rows.append(("Status sesi", "Rekaman terputus. Angka yang ditampilkan adalah hasil parsial."))
         if not cap_total:
-            rows.append(("Status sesi", "Cakupan HTTP belum terverifikasi."))
+            rows.append(("Cakupan HTTP", "Belum terverifikasi."))
+        for warning in dyn_stats.get("cleanup_warnings", []):
+            rows.append(("Pemulihan proxy", warning))
         rows.append(("Trafik emulator dalam scope", f"{cap_total} request"))
         rows.append(("Cakupan", "Penghitungan HTTP pasif. Keamanan endpoint dan autentikasi belum diuji."))
         return rows
