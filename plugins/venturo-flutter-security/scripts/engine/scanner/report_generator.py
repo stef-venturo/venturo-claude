@@ -575,6 +575,8 @@ def _dynamic_coverage_rows(summary: ScanSummary) -> List[Tuple[str, str]]:
                      ("Platform", "Android"), ("Versi aplikasi", summary.version or "Belum diketahui")])
         if "scoped_connects" in dyn_stats:
             rows.append(("Koneksi CONNECT ke domain", str(dyn_stats["scoped_connects"])))
+        if "tls_client_failures" in dyn_stats:
+            rows.append(("Handshake TLS klien gagal dalam scope", str(dyn_stats["tls_client_failures"])))
         if not cap_total:
             rows.append(("Status sesi", "Cakupan HTTP belum terverifikasi."))
         rows.append(("Trafik emulator dalam scope", f"{cap_total} request"))

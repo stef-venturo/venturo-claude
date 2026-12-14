@@ -87,6 +87,7 @@ def summarize(path, analyze):
                           platform=data["platform"], package_name=data.get("package_name"),
                           app_name=data.get("app_name"), version=data.get("version"),
                           scoped_connects=stats.get("scoped_connects"),
+                          tls_client_failures=stats.get("tls_client_failures"),
                           coverage="observed" if n else "unverified")
         auth_n = stats.get("captured_auth_requests")
         result["captured_auth_requests"] = auth_n if type(auth_n) is int and auth_n >= 0 else None
@@ -135,19 +136,6 @@ def summarize_generated_report(session):
     return {**result, "report": str(session / "report.json"), "html": str(session / "report.html")}
 
 
-def inspect(path):
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError()
-    if isinstance(data.get("allowed_domains"), list):
-        return {"kind": "config"}
-    if path.name == "manifest.json" and "files" in data:
-        return {"kind": "manifest"}
-    if "severity_counts" in data:
-        return {"kind": "report"}
-    raise ValueError()
-
-
 def audit_log(path, platform, scope_domain=None, visited_pages=()):
     if path.suffix.lower() not in (".log", ".txt") or not path.is_file():
         raise ValueError()
@@ -178,7 +166,7 @@ def audit_log(path, platform, scope_domain=None, visited_pages=()):
             "report": str(reports["json"]), "html": str(reports["html"])}
 
 
-def boot_android_avd(name):
+def boot_android_avd(name, port=8080):
     adb = android_adb()
     from scanner.dynamic_wizard import find_android_sdk_tool, _boot_emulator_with_proxy
     emulator = find_android_sdk_tool("emulator")
@@ -192,7 +180,7 @@ def boot_android_avd(name):
         raise SystemExit("AVD pilihan tidak tersedia.")
     if android_devices()["devices"]:
         raise SystemExit("Boot ini memakai ADB default. Tutup emulator uji atau lepas perangkat ADB lain dahulu.")
-    ready, proc = _boot_emulator_with_proxy(emulator, adb, name, 8080)
+    ready, proc = _boot_emulator_with_proxy(emulator, adb, name, port)
     if not ready:
         if proc and proc.poll() is None:
             proc.terminate()
@@ -207,7 +195,7 @@ def apk_has_flutter(apk):
                    for entry in archive.namelist())
 
 
-def capture_android_http(package, domain, device, startup_proxy=False):
+def capture_android_http(package, domain, device, startup_proxy=False, port=8080):
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
         raise SystemExit("Package ID Android tidak valid.")
     from http_live.session import capture
@@ -251,7 +239,9 @@ def capture_android_http(package, domain, device, startup_proxy=False):
     version_code = re.search(r"(?m)^\s*versionCode=(\d+)", info)
     version = format_app_version(version_name[1] if version_name else "",
                                  version_code[1] if version_code else "")
-    stats = capture(adb, device, domain, session, startup_proxy=startup_proxy)
+    if framework == "Flutter" and not startup_proxy:
+        raise SystemExit("Untuk Flutter, boot AVD dengan proxy lalu jalankan capture dengan --startup-proxy.")
+    stats = capture(adb, device, domain, session, startup_proxy=startup_proxy, port=port)
     summary = ScanSummary(platform="dynamic-android", target_path="", app_name=name or package, version=version,
                           package_name=package, is_flutter=framework == "Flutter")
     summary.metadata.update(scan_mode="http-coverage", framework=framework, allowed_domains=[domain],
@@ -270,7 +260,7 @@ def android_adb():
     return adb
 
 
-def android_devices(device=None):
+def android_devices(device=None, port=8080):
     """List connected system devices and report proxy readiness without changing settings."""
     adb = android_adb()
     result = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=8)
@@ -293,7 +283,7 @@ def android_devices(device=None):
     selected = device or (ready[0] if len(ready) == 1 else None)
 
     try:
-        with socket.create_connection(("127.0.0.1", 8080), timeout=1):
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
             proxy_listener = True
     except OSError:
         proxy_listener = False
@@ -309,7 +299,7 @@ def android_devices(device=None):
     return {
         "devices": devices,
         "selected_device": selected,
-        "host_port_8080_accepting_connections": proxy_listener,
+        f"host_port_{port}_accepting_connections": proxy_listener,
         "android_global_proxy_configured": global_proxy_configured,
     }
 
@@ -372,25 +362,28 @@ def audit_live_android(package, device=None, visited_pages=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("scan", "dynamic", "inspect", "summary", "analyze", "runtime-android", "runtime-ios", "runtime-android-live", "android-http-live", "android-devices", "android-boot"), default="summary")
+    parser.add_argument("--mode", choices=("scan", "dynamic", "summary", "analyze", "runtime-android", "runtime-ios", "runtime-android-live", "android-http-live", "android-devices", "android-boot"), default="summary")
     parser.add_argument("--scope-domain", help="Domain yang dibatasi untuk audit runtime log.")
     parser.add_argument("--visited-page", action="append", default=[], help="Menu yang benar-benar dibuka dalam sesi runtime.")
     parser.add_argument("--device", help="Serial ADB untuk audit live atau diagnostik Android.")
     parser.add_argument("path", nargs="?", help="Path berkas atau package ID untuk audit live Android.")
     parser.add_argument("--startup-proxy", action="store_true")
+    parser.add_argument("--proxy-port", type=int, default=8080)
     args = parser.parse_args()
+    if not 1 <= args.proxy_port <= 65535:
+        parser.error("--proxy-port harus antara 1 dan 65535.")
     try:
         if args.mode == "android-boot":
-            print(json.dumps(boot_android_avd(args.path)))
+            print(json.dumps(boot_android_avd(args.path, args.proxy_port)))
             return
         if args.mode == "android-devices":
-            result = android_devices(args.device)
+            result = android_devices(args.device, args.proxy_port)
             print(json.dumps(result, ensure_ascii=False))
             return
         if args.path is None:
             parser.error("Path berkas atau package ID diperlukan.")
         if args.mode == "android-http-live":
-            print(json.dumps(capture_android_http(args.path, args.scope_domain, args.device, args.startup_proxy)))
+            print(json.dumps(capture_android_http(args.path, args.scope_domain, args.device, args.startup_proxy, args.proxy_port)))
             return
         if args.mode == "runtime-android-live":
             print(json.dumps(audit_live_android(args.path, args.device, args.visited_page), ensure_ascii=False))
@@ -400,8 +393,6 @@ def main():
             result = scan(path)
         elif args.mode == "dynamic":
             result = dynamic(path)
-        elif args.mode == "inspect":
-            result = inspect(path)
         elif args.mode.startswith("runtime-"):
             result = audit_log(path, args.mode.removeprefix("runtime-"), args.scope_domain, args.visited_page)
         else:

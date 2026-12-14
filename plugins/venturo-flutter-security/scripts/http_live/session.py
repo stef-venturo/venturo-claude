@@ -8,7 +8,7 @@ import subprocess
 import threading
 
 
-def capture(adb, device, domain, session, *, startup_proxy=False):
+def capture(adb, device, domain, session, *, startup_proxy=False, port=8080):
     if not re.fullmatch(r"emulator-\d+", device or ""):
         raise SystemExit("Pilih serial emulator Android yang tersedia.")
     domain = (domain or "").lower().rstrip(".")
@@ -28,20 +28,22 @@ def capture(adb, device, domain, session, *, startup_proxy=False):
     if previous not in ("null", "", ":0"):
         raise SystemExit("Emulator memakai proxy lain. Pilih emulator uji khusus.")
     scope = rf"(?i)^{re.escape(domain)}:([0-9]+)$"
-    command = [mitm, "-q", "--listen-host", "127.0.0.1", "--listen-port", "8080",
+    command = [mitm, "-q", "--listen-host", "127.0.0.1", "--listen-port", str(port),
                "--allow-hosts", scope, "--allow-hosts", r"^venturo-probe\.invalid:80$", "--set", "flow_detail=0", "--set", "connection_strategy=lazy",
                "-s", str(Path(__file__).with_name("counter.py"))]
     probe_token = secrets.token_hex(16)
     proxy = subprocess.Popen(command, env={**os.environ, "VENTURO_HTTP_DOMAIN": domain,
                                               "VENTURO_PROBE": probe_token},
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True)
+                             stderr=subprocess.STDOUT, text=True, errors="replace")
     ready = threading.Event()
     count = 0
     connects = 0
+    tls_failures = 0
+    diagnostic = "Periksa mitmdump dan konfigurasi perekam."
 
     def read_events():
-        nonlocal count, connects
+        nonlocal count, connects, tls_failures, diagnostic
         for line in proxy.stdout:
             if line.strip() == "READY":
                 ready.set()
@@ -49,6 +51,13 @@ def capture(adb, device, domain, session, *, startup_proxy=False):
                 connects += 1
                 if connects == 1:
                     print("Koneksi HTTPS ke domain terdeteksi. Menunggu request HTTP.", flush=True)
+            elif line.strip() == "TLS_CLIENT_FAILED":
+                tls_failures += 1
+                print(f"Handshake TLS klien gagal dalam scope: {tls_failures}", flush=True)
+            elif "address already in use" in line.lower():
+                diagnostic = f"Port {port} sedang dipakai."
+            elif "error in script" in line.lower():
+                diagnostic = "Addon mitmdump gagal dimuat."
             elif line.strip() == "REQUEST":
                 count += 1
                 print(f"Request dalam scope: {count}", flush=True)
@@ -59,8 +68,8 @@ def capture(adb, device, domain, session, *, startup_proxy=False):
     changed = False
     try:
         if not ready.wait(8) or proxy.poll() is not None:
-            raise SystemExit("Proxy gagal dimulai. Periksa ketersediaan port 8080 dan mitmdump.")
-        forward = subprocess.run([adb, "-s", device, "reverse", "tcp:0", "tcp:8080"],
+            raise SystemExit(f"Proxy gagal dimulai. {diagnostic}")
+        forward = subprocess.run([adb, "-s", device, "reverse", "tcp:0", f"tcp:{port}"],
                                  check=True, capture_output=True, text=True, timeout=10)
         reverse_port = int(forward.stdout.strip())
         address = f"127.0.0.1:{reverse_port}"
@@ -76,7 +85,7 @@ def capture(adb, device, domain, session, *, startup_proxy=False):
             capture_output=True, timeout=8,
         )
         if probe_token.encode("ascii") not in probe.stdout:
-            raise SystemExit("Uji koneksi emulator ke perekam gagal. Periksa koneksi ADB reverse ke port host 8080.")
+            raise SystemExit(f"Uji koneksi emulator ke perekam gagal. Periksa ADB reverse ke port {port}.")
         print(f"Perekam siap. Buka aplikasi. Scope: {domain}. Request dalam scope: 0. "
               f"Penanda selesai: {stop}", flush=True)
         while not stop.exists():
@@ -105,4 +114,4 @@ def capture(adb, device, domain, session, *, startup_proxy=False):
             if reverse_port is not None:
                 subprocess.run([adb, "-s", device, "reverse", "--remove", f"tcp:{reverse_port}"],
                                check=True, capture_output=True, timeout=10)
-    return {"captured_requests": count, "scoped_connects": connects}
+    return {"captured_requests": count, "scoped_connects": connects, "tls_client_failures": tls_failures}

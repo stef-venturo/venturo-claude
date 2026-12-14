@@ -19,3 +19,8 @@ def requestheaders(flow: http.HTTPFlow):
         return
     if flow.request.host.lower().rstrip(".") == os.environ["VENTURO_HTTP_DOMAIN"]:
         print("REQUEST", flush=True)
+
+
+def tls_failed_client(data):
+    if (data.context.client.sni or "").lower().rstrip(".") == os.environ["VENTURO_HTTP_DOMAIN"]:
+        print("TLS_CLIENT_FAILED", flush=True)

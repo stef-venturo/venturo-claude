@@ -11,7 +11,7 @@ Plugin sudah menyertakan engine Python. Mulai dengan Python 3.10+ untuk static s
 | Static APK | Python 3.10+. Tambahkan JADX, Semgrep, Gitleaks, Blutter, atau Android SDK Build-Tools jika perlu pemeriksaan tambahan. |
 | Static IPA | Python 3.10+. LIEF opsional untuk audit Mach-O lebih lengkap. Paketnya ada di `requirements.txt`. Gitleaks juga opsional. |
 | Audit log lokal atau ringkasan laporan | Python 3.10+ dan file log atau laporan yang sudah tersedia. |
-| HTTP live Android | ADB, emulator sistem, mitmdump, port host 8080 tersedia, dan build staging yang memakai proxy Android serta mempercayai CA debug. |
+| HTTP live Android | ADB, emulator sistem, mitmdump, port proxy tersedia (default 8080), dan build staging yang memakai proxy Android serta mempercayai CA debug. |
 | Audit log live Android | ADB, perangkat uji terhubung, aplikasi sudah dibuka, dan terminal interaktif. |
 
 Untuk melihat tool tambahan yang tersedia, jalankan `python3 plugins/venturo-flutter-security/scripts/preflight.py --platform android` dari root repo. Ganti `android` dengan `ios` untuk IPA. Pemeriksaan ini hanya memeriksa ketersediaan tool lokal dan tidak memasang paket.
@@ -25,7 +25,7 @@ Dependensi perangkat dipasang terpisah melalui sumber yang disetujui tim. Plugin
 3. **HTTP live Android:** jalankan `/venturo-flutter-security:dynamic com.example.staging api.staging.example`. Pilih emulator. Tunggu perekam siap, buka aplikasi, lalu jelajahi halaman. Claude mengikuti penghitung request dan menyelesaikan laporan saat Anda mengatakan “selesai”. Penghitung mencakup request emulator ke hostname yang dipilih. Gunakan emulator khusus untuk satu aplikasi uji.
 4. **Penjelasan hasil:** setelah laporan tersedia, Claude menjelaskan temuan dan cakupan yang relevan, lalu memberi tautan ke file yang dibuat. Minta angka saja untuk melewati analisis, atau pakai `/venturo-flutter-security:analyze` untuk membaca hasil kembali.
 
-Mode `scripts/report.py --mode android-devices` menampilkan emulator dan perangkat yang terhubung ke ADB sistem. Jika ada lebih dari satu target, gunakan `--device <serial>`. Mode ini juga mengecek apakah port host `127.0.0.1:8080` menerima koneksi dan apakah proxy global Android terisi. Pengaturan proxy global dapat berbeda dari konfigurasi emulator. Jumlah request terekam tetap menjadi ukuran cakupan HTTP.
+Mode `scripts/report.py --mode android-devices` menampilkan emulator dan perangkat yang terhubung ke ADB sistem. Jika ada lebih dari satu target, gunakan `--device <serial>`. Untuk live Flutter, pilih AVD yang di-boot melalui mode `android-boot`, lalu gunakan `--startup-proxy` saat capture. Gunakan nilai `--proxy-port` yang sama pada kedua perintah. Mode ini juga mengecek apakah port host `127.0.0.1:8080` menerima koneksi dan apakah proxy global Android terisi. Pengaturan proxy global dapat berbeda dari konfigurasi emulator. Jumlah request terekam tetap menjadi ukuran cakupan HTTP.
 
 Audit log live menunggu konfirmasi pengguna dan berhenti jika koneksi ADB atau proses aplikasi berubah. Hasilnya berisi audit log, dengan cakupan HTTP nol. Untuk membaca cakupan trafik dari sesi scanner yang sudah berjalan, berikan manifest hasil sesi tersebut.
 
