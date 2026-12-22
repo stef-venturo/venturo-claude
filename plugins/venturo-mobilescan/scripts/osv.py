@@ -205,7 +205,6 @@ def scan_gradle(project, db: Path = MAVEN_DB_PATH, now: float | None = None) -> 
     """Library repo Gradle (gradle_libs) dengan DB OSV Maven lokal. Tidak menyentuh jaringan.
     Library yang tidak ikut APK (tes / alat build) tetap dilaporkan, severity dibatasi `NON_APK_CAP`."""
     import gradle_libs
-    import maven_version
     libs = gradle_libs.collect(project)
     base = {"ecosystem": "Maven", "coverage": libs["coverage"], "lockfiles": libs["lockfiles"],
             "uncertain": [{"package": d.coord, "why": d.why, "location": d.location} for d in libs["uncertain"]]}
@@ -215,24 +214,34 @@ def scan_gradle(project, db: Path = MAVEN_DB_PATH, now: float | None = None) -> 
     if isinstance(loaded, dict):
         return {**base, **loaded}
     advisories, age = loaded
-    coords = {d.coord for d in libs["deps"]}
-    relevant = [a for a in advisories   # saring sekali; dipindai ulang per versi unik di bawah
-                if any((e.get("package") or {}).get("name") in coords for e in a.get("affected") or [])]
-    findings = []
+    findings, skipped = _maven_findings(advisories, libs["deps"])
+    return {**base, **_result(len(libs["deps"]), advisories, age, findings, skipped)}
+
+
+def _advisories_for(advisories: list[dict], names: set[str]) -> list[dict]:
+    return [a for a in advisories if any((e.get("package") or {}).get("name") in names for e in a.get("affected") or [])]
+
+
+def _maven_findings(advisories: list[dict], deps: list) -> tuple[list[dict], set]:
+    """Cocokkan per versi unik (satu library bisa muncul dengan beberapa versi); severity non-APK dibatasi."""
+    import gradle_libs
+    import maven_version
+    relevant = _advisories_for(advisories, {d.coord for d in deps})   # saring sekali, dipindai ulang per versi
     by_version: dict[str, list] = {}
-    for d in libs["deps"]:
+    for d in deps:
         by_version.setdefault(d.version, []).append(d)
-    skipped: set = set()
-    for version, deps in by_version.items():   # satu library bisa muncul dengan beberapa versi
-        hits, sk = _match(relevant, "Maven", {d.coord: version for d in deps}, maven_version.Key)
+    findings, skipped = [], set()
+    for version, group in by_version.items():
+        hits, sk = _match(relevant, "Maven", {d.coord: version for d in group}, maven_version.Key)
         skipped |= sk
-        where = {d.coord: d for d in deps}
+        where = {d.coord: d for d in group}
         for f in hits:
             d = where[f["package"]]
-            sev = f["severity"] if gradle_libs.SCOPE_RANK[d.scope] >= gradle_libs.SCOPE_RANK["unknown"] else _cap(f["severity"])
-            findings.append({**f, "severity": sev, "official_severity": f["severity"], "scope": d.scope,
+            ships = gradle_libs.SCOPE_RANK[d.scope] >= gradle_libs.SCOPE_RANK["unknown"]
+            findings.append({**f, "severity": f["severity"] if ships else _cap(f["severity"]),
+                             "official_severity": f["severity"], "scope": d.scope,
                              "scope_label": gradle_libs.SCOPE_LABEL[d.scope], "location": d.location})
-    return {**base, **_result(len(libs["deps"]), advisories, age, findings, skipped)}
+    return findings, skipped
 
 
 def _selfcheck() -> None:

@@ -395,6 +395,9 @@ def _check_collect() -> None:
         assert {("okio", "apk"), ("hamcrest-core", "dev")} <= {(d.coord.split(":")[1], d.scope) for d in res["deps"]}
 
 
+HOSTILE_SIZE = 40_000   # regex kuadratik makan puluhan detik di ukuran ini; linear < 0,1 detik
+
+
 def _check_notations() -> None:
     """Bentuk penulisan lain + input tak tepercaya (review FEI-151)."""
     import time
@@ -412,7 +415,7 @@ def _check_notations() -> None:
         ("eight", "8")], deps
     assert used == {"nine": "apk"}, used
     assert _build_file_values('val a = "1"\nflavor { val a = "2" }\nval b = "3"') == {"b": "3"}, "nilai ganda dibuang"
-    for hostile in ("\n" * 40_000 + "x", "implementation(libs.a" + " " * 20_000 + "x"):
+    for hostile in ("\n" * HOSTILE_SIZE + "x", "implementation(libs.a" + " " * HOSTILE_SIZE + "x"):
         start = time.monotonic()
         _module_deps(hostile, "b", {}, {}, {})
         assert time.monotonic() - start < 1, "regex tidak boleh kuadratik pada input tak tepercaya"
