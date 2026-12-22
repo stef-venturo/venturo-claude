@@ -271,17 +271,37 @@ def _version_name(app: Path, mod: str) -> str | None:
     return safe_version(m.group(1)) if m else None
 
 
+_APP_ID_EXPR = re.compile(r"""\bapplicationId\b\s*=?\s*(["'][^"'\n]*["']|[A-Za-z_][\w.]*(?:\(\s*["']\w+["']\s*\))?)""")
+APP_ID_RX = re.compile(r"[A-Za-z][\w.]{0,127}")
+
+
 def _application_ids(app: Path, mod: str) -> list[str]:
-    """Semua applicationId literal (defaultConfig + override per flavor), urut kemunculan."""
-    ids = re.findall(r'applicationId\s*=?\s*["\']([A-Za-z][\w.]{0,127})["\']', _gradle_text(app, mod))
-    return list(dict.fromkeys(ids))
+    """Semua applicationId (defaultConfig + override per flavor), urut kemunculan. Literal dibaca langsung;
+    variabel (`APP_ID`, `"${appId}"`, `project.property("x")`) dicari nilainya di gradle.properties dan
+    `val/def/ext` build file (gradle_libs.properties). Tetap tak terbaca (dari CI / fungsi) = dilewati."""
+    import gradle_libs
+    module_dir = app / mod
+    root = app / "android" if mod == FLUTTER_MODULE else app
+    props: dict | None = None
+    out = []
+    for raw in _APP_ID_EXPR.findall(_gradle_text(app, mod)):
+        value = raw[1:-1] if raw[0] in "\"'" else raw
+        if raw[0] not in "\"'" or "$" in value:
+            props = gradle_libs.properties(root, module_dir) if props is None else props
+            value = gradle_libs.resolve(value, props)
+        if value and APP_ID_RX.fullmatch(value):   # nilai tak tepercaya tampil di laporan: hanya bentuk paket
+            out.append(value)
+    return list(dict.fromkeys(out))
 
 
 def _application_id(app: Path, mod: str = FLUTTER_MODULE) -> str | None:
-    """applicationId literal di gradle app (dipakai mencocokkan repo dengan APK). Variabel = None."""
-    gradle = next((app / g for g in gradle_files(mod) if (app / g).is_file()), None)
-    m = re.search(r'applicationId\s*=?\s*["\']([\w.]+)["\']', gradle.read_text(errors="replace")) if gradle else None
-    return m.group(1) if m else None
+    """applicationId pertama (defaultConfig) untuk mencocokkan repo dengan APK. Tak ditulis sama sekali =
+    `namespace` (perilaku AGP). Tak terbaca = None."""
+    text = _gradle_text(app, mod)
+    if (ids := _application_ids(app, mod)) or _APP_ID_EXPR.search(text):
+        return next(iter(ids), None)   # ditulis tapi tak terbaca: jangan tebak dari namespace
+    m = re.search(r"""\bnamespace\s*=?\s*["']([^"'\n]+)["']""", text)
+    return m.group(1) if m and APP_ID_RX.fullmatch(m.group(1)) else None
 
 
 def _location(f: dict, facts: dict, manifest: str = MANIFEST) -> str:
@@ -390,6 +410,34 @@ def _check_native() -> None:
         assert scan(root, "mobile")["sdk"]["min"] is None, "flutter.* di repo native: tak dibaca dari SDK Flutter"
         _check_native_hostile(root)
     _check_native_root()
+    _check_application_id_forms()
+
+
+def _check_application_id_forms() -> None:
+    """applicationId variabel dibaca nilainya (FEI-151); tak ditulis = namespace; tak terbaca = None, bukan tebakan."""
+    import tempfile
+    cases = (('final def APP_ID = "com.contoh.var"\nandroid { defaultConfig { applicationId APP_ID } }', None),
+             ('android { defaultConfig { applicationId = appId } }', "appId=com.contoh.prop\n"),
+             ('android { defaultConfig { applicationId "${appId}" } }', "appId=com.contoh.prop\n"),
+             ('android { defaultConfig { applicationId = project.property("appId") as String } }', "appId=com.contoh.prop\n"),
+             ('ext { appId = "com.contoh.ext" }\nandroid { defaultConfig { applicationId rootProject.ext.appId } }', None),
+             ('android { namespace "com.contoh.ns"\n defaultConfig { applicationIdSuffix ".debug" } }', None))
+    want = ["com.contoh.var", "com.contoh.prop", "com.contoh.prop", "com.contoh.prop", "com.contoh.ext", "com.contoh.ns"]
+    for (gradle, props), expect in zip(cases, want):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "mobile").mkdir()
+            (root / "mobile/build.gradle").write_text(gradle)
+            if props:
+                (root / "gradle.properties").write_text(props)
+            assert _application_id(root, "mobile") == expect, (gradle, _application_id(root, "mobile"))
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "mobile").mkdir()
+        for gradle in ('android { namespace "com.ns"\n defaultConfig { applicationId System.getenv("ID") } }',
+                       'android { defaultConfig { applicationId "${base}.app" } }',
+                       'val id = "bukan paket; rm -rf"\nandroid { defaultConfig { applicationId = id } }'):
+            (Path(d) / "mobile/build.gradle").write_text(gradle)
+            assert _application_id(Path(d), "mobile") is None, gradle
 
 
 def _check_native_root() -> None:
