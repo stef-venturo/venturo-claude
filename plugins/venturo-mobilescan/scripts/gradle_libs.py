@@ -20,7 +20,10 @@ import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import tomllib
+
 import gradle_project
+import gradle_sources
 import maven_version
 
 SCOPE_RANK = {"apk": 3, "unknown": 2, "dev": 1, "build": 0}
@@ -31,6 +34,9 @@ SCOPE_NOTE = {"dev": "Library tes / debug: tidak ikut APK rilis, tetapi ikut APK
               "build": "Alat build: tidak ikut APK. Yang terancam mesin build / CI, yang bisa dipakai menyisipkan kode "
                        "ke APK atau mencuri kunci rilis."}
 UNREADABLE = "baris dependensi tidak dikenali, library ini tidak dicek"
+CATALOG_UNREADABLE = "file TOML rusak, library di dalamnya tidak dicek"
+CATALOG_ENTRY_UNREADABLE = "entri version catalog tidak dikenali, library ini tidak dicek"
+SCRIPT_UNREADABLE = "script yang di-apply tidak terbaca, library di dalamnya tidak dicek"
 MAX_SNIPPET = 80   # potongan baris dependensi tak dikenali yang tampil di laporan
 BUILDSRC = "buildSrc"
 # bukan dependensi Maven (modul sendiri, file lokal, API Gradle)
@@ -51,10 +57,10 @@ _STRING = gradle_project._STRING
 # pemisah pernyataan di luar string; string utuh dipertahankan (isi `${x}` tidak terpotong)
 _STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
 _BLOCK_SPLIT = re.compile(rf"({_STRING})|([{{}};])")
-_STRING_COORD = re.compile(rf"""["']{_COORD}(?::([^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
+_STRING_COORD = re.compile(rf"""["']{_COORD}(?::(?P<version>[^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
                         r"""(?:\s*,\s*version\s*[:=]\s*["']([^"']+)["'])?""")
-_ACCESSOR = re.compile(r"^libs\.((?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s)]*$")
+_ACCESSOR = re.compile(r"^(\w+\.(?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s)]*$")   # libs.x, deps.y
 # flavor `testing` / `debugger` bukan source set tes / debug: setelah awalan harus huruf besar atau habis
 _DEV_PREFIX = re.compile(r"^(?:test|androidTest|testFixtures|debug)(?![a-z])")
 _FIND_LIBRARY = re.compile(r"""find(Library|Bundle)\s*\(\s*["']([\w.\-]+)["']\s*\)""")
@@ -63,6 +69,7 @@ _NAME_REF = re.compile(r"^([A-Za-z_][\w.]*)[\s)]*$")   # `Deps.retrofit`, `retro
 _KOTLIN_MODULE = re.compile(r"""^kotlin\s*\(\s*["']([\w\-]+)["']""")   # kotlin("stdlib") -> kotlin-stdlib
 _CONCAT = re.compile(r"^\s*\+\s*(?:([A-Za-z_][\w.]*)(?![\w.(]))?")   # `+ nama` saja; `+ f()` = ekspresi
 MAX_JOIN = 10   # satu dependensi tak wajar ditulis lebih dari ini
+_NOT_CONFIG = frozenset({"id", "alias", "version", "because", "namespace", "group", "name", "classpath"})
 
 
 @dataclass(frozen=True)
@@ -92,9 +99,12 @@ def config_scope(config: str) -> str | None:
     """Pemakaian dari nama konfigurasi Gradle. None = bukan konfigurasi dependensi (namespace, id, ...)."""
     low = config.lower()
     if low.startswith(("ksp", "kapt")) or low.endswith(("annotationprocessor", "compileonly", "compileonlyapi",
-                                                         "lintchecks", "lintpublish", "classpath")) or low == "detektplugins":
+                                                         "lintchecks", "lintpublish", "classpath", "provided")) \
+            or low == "detektplugins":
         return "build"
-    if not low.endswith(("implementation", "api", "runtimeonly", "corelibrarydesugaring")):
+    # `compile`, `apk`, `testCompile`, `androidTestUtil`: nama lama Gradle < 7, masih ada di repo lama
+    if not low.endswith(("implementation", "api", "runtimeonly", "corelibrarydesugaring", "compile", "androidtestutil")) \
+            and low != "apk":
         return None
     return "dev" if _is_dev_config(config) else "apk"
 
@@ -129,10 +139,21 @@ def _build_file_values(text: str) -> dict[str, str]:
         r"""([A-Za-z_]\w*)["']?\s*\]?\s*[=,]\s*["']([^"'$\n]+)["']""", text)]
     for block in re.findall(r"\bext\s*\{([^{}]*)\}", text):
         pairs += re.findall(r"""^\s*([A-Za-z_]\w*)\s*=\s*["']([^"'$\n]+)["']""", block, re.M)
+    pairs += _map_values(text)
     values: dict[str, set] = {}
     for k, v in pairs:
-        values.setdefault(k, set()).add(v)
-    return {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
+        values.setdefault(re.sub(r"^(?:project\.|rootProject\.)?ext\.", "", k), set()).add(v)
+    flat = {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
+    return {k: _expand(k, v, flat) for k, v in flat.items()}
+
+
+def _map_values(text: str) -> list[tuple[str, str]]:
+    """Gaya Groovy lama: `deps.okhttp = "..."` dan map satu tingkat `ext.deps = [okhttp: "g:n:$ver"]` ->
+    ("deps.okhttp", nilai). Map bersarang tidak dibaca (barisnya muncul sebagai tak dikenali)."""
+    pairs = re.findall(r"""(?<![\w.])([A-Za-z_]\w*(?:\.\w+)+)\s*=\s*["']([^"'\n]+)["']""", text)
+    for name, body in re.findall(r"""\b([A-Za-z_][\w.]*)\s*=\s*\[([^\[\]]*)\]""", text):
+        pairs += [(f"{name}.{k}", v) for k, v in re.findall(r"""\b(\w+)\s*:\s*["']([^"'\n]*)["']""", body)]
+    return pairs
 
 
 def _lookup(name: str, props: dict[str, str]) -> str | None:
@@ -191,15 +212,69 @@ def _catalog_coord(spec) -> str | None:
     return coord if isinstance(coord, str) and re.fullmatch(_COORD, coord) else None
 
 
-def catalog(root: Path) -> tuple[dict[str, tuple[str, str | None, str | None]], dict[str, list[str]]]:
-    """(alias -> (group:name, versi, alasan tak pasti), bundle -> [alias]); alias dinormalisasi seperti accessor."""
-    versions = gradle_project._catalog_table(root, "versions")
-    libs = {_norm_alias(alias): (coord, *_catalog_version(spec, versions))
-            for alias, spec in gradle_project._catalog_table(root, "libraries").items()
-            if (coord := _catalog_coord(spec))}
-    bundles = {_norm_alias(b): [_norm_alias(a) for a in v if isinstance(a, str)]
-               for b, v in gradle_project._catalog_table(root, "bundles").items() if isinstance(v, list)}
-    return libs, bundles
+@dataclass(frozen=True)
+class Catalog:
+    """Version catalog repo. Kunci = accessor tanpa `libs.` (catalog lain: `deps.okhttp`)."""
+    libs: dict = field(default_factory=dict)        # kunci -> (group:name, versi, alasan tak pasti, file catalog)
+    bundles: dict = field(default_factory=dict)     # kunci bundle -> [kunci library]
+    names: frozenset = frozenset({gradle_sources.DEFAULT_CATALOG})
+    problems: tuple = ()                            # Dep "tidak dicek": file rusak / entri tak dikenali
+
+    def key(self, accessor: str) -> tuple[str, str] | None:
+        """`libs.okhttp` -> ("", "okhttp"), `deps.bundles.net` -> ("deps.", "bundles.net"); bukan catalog = None."""
+        head, _, rest = accessor.partition(".")
+        if head not in self.names or not rest:
+            return None
+        return ("" if head == gradle_sources.DEFAULT_CATALOG else f"{head}."), rest
+
+
+def _toml(path: Path) -> dict | None:
+    """Isi TOML; None = rusak (dilaporkan, bukan dianggap kosong)."""
+    try:
+        data = tomllib.loads(_read(path))
+    except tomllib.TOMLDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _table(data: dict, name: str) -> dict:
+    t = data.get(name, {})
+    return t if isinstance(t, dict) else {}
+
+
+def _one_catalog(prefix: str, rel: str, data: dict) -> tuple[dict, dict, list[Dep]]:
+    libs, problems = {}, []
+    versions = _table(data, "versions")
+    for alias, spec in _table(data, "libraries").items():
+        coord = _catalog_coord(spec)
+        if coord:
+            libs[prefix + _norm_alias(alias)] = (coord, *_catalog_version(spec, versions), rel)
+        else:
+            problems.append(Dep(f"{rel}: {alias}"[:MAX_SNIPPET], None, "unknown", rel, CATALOG_ENTRY_UNREADABLE))
+    bundles = {prefix + _norm_alias(b): [prefix + _norm_alias(a) for a in v if isinstance(a, str)]
+               for b, v in _table(data, "bundles").items() if isinstance(v, list)}
+    return libs, bundles, problems
+
+
+def catalog(root: Path) -> Catalog:
+    """Semua version catalog repo (libs + yang didaftarkan settings). File rusak / entri tak dikenali tidak
+    dibuang diam-diam: masuk `problems`."""
+    libs, bundles, problems = {}, {}, []
+    files = gradle_sources.catalog_files(root)
+    for name, path in files.items():
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix() if gradle_sources._inside(root, path) else path.name
+        data = _toml(path)
+        if data is None:
+            problems.append(Dep(f"version catalog {rel}", None, "unknown", rel, CATALOG_UNREADABLE))
+            continue
+        prefix = "" if name == gradle_sources.DEFAULT_CATALOG else f"{name}."
+        one_libs, one_bundles, bad = _one_catalog(prefix, rel, data)
+        libs.update(one_libs)
+        bundles.update(one_bundles)
+        problems += bad
+    return Catalog(libs, bundles, frozenset(files), tuple(problems))
 
 
 def _literals(rest: str, props: dict[str, str]) -> list[tuple[str, str | None, str | None]]:
@@ -232,6 +307,8 @@ def _coord_version(g: str, n: str, v: str | None, props: dict[str, str]) -> tupl
         return f"{g}:{n}", None, FROM_BOM
     if "$" in v:
         r = resolve(v, props)
+        if r and not maven_version.is_exact(r):   # nilai variabel tidak ditampilkan: bisa saja bukan versi (token)
+            return f"{g}:{n}", None, f"versi dari variabel ({v}) bukan angka pasti"
         return (f"{g}:{n}", r, None) if r else (f"{g}:{n}", None, f"versi dari variabel ({v})")
     return f"{g}:{n}", v, None
 
@@ -268,16 +345,28 @@ def _unreadable(config: str, rest: str, scope: str, rel: str) -> Dep:
 def _dependency_stmt(stmt: str, in_buildscript: bool) -> tuple[str, str, str] | None:
     """(konfigurasi, scope, sisa) bila pernyataan ini baris dependensi. Blok (`ksp {`) dan properti
     (`renderscriptTargetApi = 26`, `testImplementation.exclude`) bukan baris dependensi."""
-    add = _ADD_CALL.match(stmt)
-    m = None if add else _DEP_STMT.match(stmt)
-    if not (add or m):
+    split = _split_stmt(stmt)
+    if split is None:
         return None
-    config, rest = (add.group(1), add.group(2).strip()) if add else (m.group("quoted") or m.group("bare"),
-                                                                    m.group("rest").strip())
-    scope = config_scope(config)
+    config, rest = split
+    scope = config_scope(config) or _custom_config_scope(config, rest)
     if scope is None or (config == "classpath" and not in_buildscript) or not rest or rest[0] in ".=":
         return None
     return config, scope, rest
+
+
+def _split_stmt(stmt: str) -> tuple[str, str] | None:
+    """(nama konfigurasi, sisa): `add("implementation", ...)` atau `implementation(...)` / `"implementation"(...)`."""
+    if (add := _ADD_CALL.match(stmt)):
+        return add.group(1), add.group(2).strip()
+    m = _DEP_STMT.match(stmt)
+    return (m.group("quoted") or m.group("bare"), m.group("rest").strip()) if m else None
+
+
+def _custom_config_scope(config: str, rest: str) -> str | None:
+    """Konfigurasi buatan sendiri / `force` dengan koordinat lengkap (`group:nama:versi`): tetap dicek."""
+    coord = _STRING_COORD.match(rest)
+    return "unknown" if coord and coord.group("version") and config not in _NOT_CONFIG else None
 
 
 @dataclass(frozen=True)
@@ -300,7 +389,20 @@ def _rest_deps(config: str, scope: str, rest: str, bf: BuildFile) -> list[Dep]:
     return [Dep(coord, version, scope, where, why) for coord, version, why in found]
 
 
-def _module_deps(text: str, bf: BuildFile, libs: dict, bundles: dict) -> tuple[list[Dep], dict[str, str]]:
+def _catalog_keys(rest: str, cat: Catalog) -> list[str] | None:
+    """Kunci library catalog yang dirujuk (`libs.x`, `libs.bundles.y`, `deps.z`). None = bukan rujukan catalog
+    yang ada (mis. `libs` map Groovy, alias yang tidak ada): diteruskan ke pembaca biasa, tidak dibuang."""
+    acc = _ACCESSOR.match(rest)
+    split = cat.key(acc.group(1)) if acc else None
+    if not split:
+        return None
+    prefix, name = split
+    bundle = name.removeprefix("bundles.")
+    keys = cat.bundles.get(prefix + bundle) if bundle != name else [prefix + name]
+    return keys if keys and all(k in cat.libs for k in keys) else None
+
+
+def _module_deps(text: str, bf: BuildFile, cat: Catalog) -> tuple[list[Dep], dict[str, str]]:
     """(dependensi literal + baris tak dikenali, alias catalog -> scope) dari satu build file."""
     deps, used = [], {}
     text = join_open_parens(strip_comments(text))
@@ -310,9 +412,8 @@ def _module_deps(text: str, bf: BuildFile, libs: dict, bundles: dict) -> tuple[l
         if parsed is None:
             continue
         config, scope, rest = parsed
-        if (acc := _ACCESSOR.match(rest)):
-            name = acc.group(1)
-            for a in (bundles.get(name[len("bundles."):], []) if name.startswith("bundles.") else [name]):
+        if (keys := _catalog_keys(rest, cat)) is not None:
+            for a in keys:
                 used[a] = max(scope, used.get(a, scope), key=SCOPE_RANK.__getitem__)
             continue
         deps += _rest_deps(config, scope, rest, bf)
@@ -444,25 +545,46 @@ def _module_dir(root: Path, module: str) -> Path:
     return root if module == gradle_project.ROOT_MODULE else root / module
 
 
+def _sources(root: Path, d: Path, consts: dict, scripts: list[Path]) -> BuildFile:
+    """Nilai yang bisa dirujuk build file modul `d`: konstanta buildSrc, nilai script yang di-apply (root dan modul),
+    gradle.properties + build file root dan modul (paling akhir = menang)."""
+    applied = {}
+    for p in scripts:
+        rel = p.relative_to(root).as_posix()
+        applied.update({k: (v, rel) for k, v in _build_file_values(strip_comments(_read(p))).items()})
+    sources = {**consts, **applied, **property_sources(root, d)}
+    return BuildFile("", {k: v for k, (v, _) in sources.items()}, {k: f for k, (_, f) in sources.items()})
+
+
 def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
-    """Dependensi yang ditulis di build file (literal) + version catalog (pemakaian dari build file / build-logic)."""
-    libs, bundles = catalog(root)
-    deps: list[Dep] = []
+    """Dependensi yang ditulis di build file dan script yang di-apply (literal) + version catalog (pemakaian dari
+    build file / build-logic). Yang tidak terbaca (catalog rusak, script di luar repo) masuk sebagai tak pasti."""
+    cat = catalog(root)
+    deps: list[Dep] = list(cat.problems)
     used = _convention_used(root)
     consts = buildsrc_constants(root)
+    root_bf = gradle_project._build_file(root)
+    root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
+    parsed: set[Path] = set()
     for d in dirs:
         bf = gradle_project._build_file(d)
         if not bf:
             continue
-        sources = {**consts, **property_sources(root, d)}
-        build = BuildFile(bf.relative_to(root).as_posix(), {k: v for k, (v, _) in sources.items()},
-                          {k: f for k, (_, f) in sources.items()})
-        found, aliases = _module_deps(_read(bf), build, libs, bundles)
-        deps += found
-        for a, s in aliases.items():
-            used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
-    return deps + [Dep(coord, version, used.get(alias, "unknown"), gradle_project.CATALOG, why)
-                   for alias, (coord, version, why) in libs.items()]
+        scripts, unreadable = gradle_sources.script_tree(root, bf)
+        base = _sources(root, d, consts, list(dict.fromkeys([*root_scripts, *scripts])))
+        for f in (bf, *scripts):
+            if f in parsed:
+                continue
+            parsed.add(f)
+            rel = f.relative_to(root).as_posix()
+            found, aliases = _module_deps(_read(f), replace(base, rel=rel), cat)
+            deps += found
+            for a, s in aliases.items():
+                used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
+        rel_bf = bf.relative_to(root).as_posix()
+        deps += [Dep(f"apply from: {u}"[:MAX_SNIPPET], None, "unknown", rel_bf, SCRIPT_UNREADABLE) for u in unreadable]
+    return deps + [Dep(coord, version, used.get(alias, "unknown"), rel, why)
+                   for alias, (coord, version, why, rel) in cat.libs.items()]
 
 
 def _locked_deps(root: Path, dirs: list[Path]) -> tuple[list[Dep], list[Path]]:
@@ -477,7 +599,7 @@ def collect(project: gradle_project.Project) -> dict:
     """Library repo Gradle. `coverage` = "lockfile" (termasuk library turunan) atau "direct" (hanya library langsung):
     lengkap bila modul app (repo library: semua modul) punya gradle.lockfile."""
     root = project.root
-    dirs = list(dict.fromkeys([root, *(_module_dir(root, m) for m in project.modules)]))
+    dirs = gradle_sources.project_modules(root, [root, *(_module_dir(root, m) for m in project.modules)])
     locked, locks = _locked_deps(root, dirs)
     need = [project.app_module] if project.app_module else list(project.modules)
     complete = bool(locks) and all(_module_dir(root, m) / LOCKFILE in locks for m in need)
@@ -492,251 +614,3 @@ def _split_exact(deps: list[Dep]) -> tuple[list[Dep], list[Dep]]:
     rest = [d if d.why else replace(d, why=f"versi bukan angka pasti ({d.version})")
             for d in deps if not maven_version.is_exact(d.version)]
     return exact, rest
-
-
-def _check_scopes() -> None:
-    table = {"implementation": "apk", "api": "apk", "runtimeOnly": "apk", "prodImplementation": "apk",
-             "releaseApi": "apk", "coreLibraryDesugaring": "apk", "testImplementation": "dev",
-             "androidTestImplementation": "dev", "testDemoImplementation": "dev", "debugImplementation": "dev",
-             "kspTest": "build", "ksp": "build", "kapt": "build", "annotationProcessor": "build",
-             "compileOnly": "build", "lintChecks": "build", "classpath": "build", "compileOnlyApi": "build",
-             "testingImplementation": "apk", "debuggerImplementation": "apk", "testingReleaseApi": "apk",
-             "namespace": None, "id": None, "alias": None, "buildConfigField": None}
-    for config, scope in table.items():
-        assert config_scope(config) == scope, (config, config_scope(config), scope)
-    assert _lock_scope("releaseRuntimeClasspath,debugRuntimeClasspath") == "apk"
-    assert _lock_scope("debugRuntimeClasspath,debugUnitTestRuntimeClasspath") == "dev"
-    assert _lock_scope("kapt,lintClassPath") == "build"
-    # nama konfigurasi dari gradle.lockfile asli (Gradle 9.6, AGP 8): hanya releaseRuntimeClasspath = ikut APK rilis
-    for configs, scope in (("debugCompileClasspath,releaseCompileClasspath,releaseRuntimeClasspath", "apk"),
-                           ("debugAndroidTestRuntimeClasspath,debugUnitTestRuntimeClasspath", "dev"),
-                           ("androidLintTool,kotlin-extension,kotlinCompilerClasspath", "build"),
-                           ("kotlinCompilerPluginClasspathRelease,releaseLintChecksClasspath", "build"),
-                           ("unified-test-platform-gradle-work-action", "build"), ("releaseCompileClasspath", "build")):
-        assert _lock_scope(configs) == scope, (configs, _lock_scope(configs))
-
-
-CATALOG_FIXTURE = """[versions]
-okhttp = "4.9.0"
-[libraries]
-okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
-guava = "com.google.guava:guava:31.0.1-android"
-jsoup = { group = "org.jsoup", name = "jsoup", version = { strictly = "1.15.1" } }
-compose-ui = { module = "androidx.compose.ui:ui" }
-junit = "junit:junit:4.12"
-agp = "com.android.tools.build:gradle:8.5.0"
-coroutines = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0"
-rusak = 5
-[bundles]
-net = ["okhttp", "guava"]
-"""
-
-APP_FIXTURE = """plugins { id("com.android.application") }
-val commonsVer = "2.5"
-dependencies {
-    implementation(libs.bundles.net)
-    implementation(platform("androidx.compose:compose-bom:2024.01.00"))
-    implementation(libs.compose.ui)
-    debugImplementation(libs.jsoup)
-    testImplementation(libs.junit)
-    implementation("commons-io:commons-io:$commonsVer")
-    implementation "org.bouncycastle:bcprov-jdk15on:${bcVer}"
-    implementation group: 'org.json', name: 'json', version: '20180130'
-    implementation("com.example:dinamis:1.+")
-    // implementation("com.example:dikomentari:1.0")
-    implementation(project(":core"))
-    ksp("com.google.dagger:hilt-compiler:2.50")
-}
-"""
-
-
-def _check_collect() -> None:
-    import tempfile
-    with tempfile.TemporaryDirectory() as t:
-        r = Path(t)
-        (r / "settings.gradle.kts").write_text('include(":app")\n')
-        (r / "gradle").mkdir()
-        (r / gradle_project.CATALOG).write_text(CATALOG_FIXTURE)
-        (r / "app").mkdir()
-        (r / "app/build.gradle.kts").write_text(APP_FIXTURE)
-        (r / "build-logic/convention/src/main/kotlin").mkdir(parents=True)
-        (r / "build-logic/convention/build.gradle.kts").write_text("dependencies { compileOnly(libs.agp) }\n")
-        (r / "build-logic/convention/src/main/kotlin/Android.kt").write_text(
-            'add("implementation", libs.findLibrary("coroutines").get())\n')
-        res = collect(gradle_project.detect(r))
-        got = {(d.coord.split(":")[1], d.version, d.scope) for d in res["deps"]}
-        want = {("okhttp", "4.9.0", "apk"), ("guava", "31.0.1-android", "apk"), ("jsoup", "1.15.1", "dev"),
-                ("junit", "4.12", "dev"), ("commons-io", "2.5", "apk"), ("json", "20180130", "apk"),
-                ("compose-bom", "2024.01.00", "apk"), ("hilt-compiler", "2.50", "build"),
-                ("gradle", "8.5.0", "build"), ("kotlinx-coroutines-android", "1.8.0", "apk")}
-        assert got == want, (got ^ want)
-        unc = {d.coord.split(":")[1]: d.why for d in res["uncertain"]}
-        assert set(unc) == {"ui", "bcprov-jdk15on", "dinamis"}, unc
-        assert "BOM" in unc["ui"] and "bcVer" in unc["bcprov-jdk15on"], unc
-        assert res["coverage"] == "direct" and not res["lockfiles"]
-        loc = {d.coord.split(":")[1]: d.location for d in res["deps"]}
-        assert loc["okhttp"] == gradle_project.CATALOG and loc["commons-io"] == "app/build.gradle.kts", loc
-        (r / "gradle.properties").write_text("bcVer=1.70\n")
-        assert ("org.bouncycastle:bcprov-jdk15on", "1.70") in {(d.coord, d.version) for d in collect(
-            gradle_project.detect(r))["deps"]}, "variabel dari gradle.properties"
-        (r / "app" / LOCKFILE).write_text(
-            "# lockfile\ncom.squareup.okio:okio:2.8.0=debugRuntimeClasspath,releaseRuntimeClasspath\n"
-            "org.hamcrest:hamcrest-core:1.3=debugUnitTestRuntimeClasspath\nempty=annotationProcessor\n")
-        res = collect(gradle_project.detect(r))
-        assert res["coverage"] == "lockfile" and res["lockfiles"] == ["app/gradle.lockfile"], res["coverage"]
-        assert {("okio", "apk"), ("hamcrest-core", "dev")} <= {(d.coord.split(":")[1], d.scope) for d in res["deps"]}
-
-
-HOSTILE_SIZE = 40_000   # regex kuadratik makan puluhan detik di ukuran ini; linear < 0,1 detik
-
-
-def _check_notations() -> None:
-    """Bentuk penulisan lain + input tak tepercaya (review FEI-151)."""
-    import time
-    text = ('dependencies { implementation("a:one:1") }\n'
-            'implementation("a:two:2"); implementation("a:three:3")\n'
-            "implementation 'a:four:4', 'a:five:5'\n"
-            '"implementation"("a:six:6")\n'
-            'implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("**/*.jar"))))\n'
-            'implementation("a:seven:7")\n/* komentar */\n'
-            'implementation("a:eight:${v}") { exclude(group = "x") }\n'
-            'implementation(libs.nine.asProvider())\n')
-    deps, used = _module_deps(text, BuildFile("app/build.gradle.kts", {"v": "8"}), {}, {})
-    assert [(d.coord.split(":")[1], d.version) for d in deps] == [
-        ("one", "1"), ("two", "2"), ("three", "3"), ("four", "4"), ("five", "5"), ("six", "6"), ("seven", "7"),
-        ("eight", "8")], deps
-    assert used == {"nine": "apk"}, used
-    assert _build_file_values('val a = "1"\nflavor { val a = "2" }\nval b = "3"') == {"b": "3"}, "nilai ganda dibuang"
-    for hostile in ("\n" * HOSTILE_SIZE + "x", "implementation(libs.a" + " " * HOSTILE_SIZE + "x"):
-        start = time.monotonic()
-        _module_deps(hostile, BuildFile("b", {}), {}, {})
-        assert time.monotonic() - start < 1, "regex tidak boleh kuadratik pada input tak tepercaya"
-
-
-BUILDSRC_FIXTURE = """object Versions {
-    const val retrofit = "2.9.0"
-    const val okhttp = "4.9.0"
-}
-object Deps {
-    const val retrofit = "com.squareup.retrofit2:retrofit:${Versions.retrofit}"
-    object Square {
-        val okhttp = "com.squareup.okhttp3:okhttp:${Versions.okhttp}"
-    }
-    const val leak = "com.squareup.leakcanary:leakcanary-android:$leakVersion"
-    private const val leakVersion = "2.12"
-    const val ganda = "a:b:1"
-}
-object Lain { const val ganda = "a:b:2" }
-"""
-
-LEGACY_APP = """dependencies {
-    implementation(Deps.retrofit)
-    implementation Deps.Square.okhttp
-    debugImplementation(Deps.leak)
-    implementation(
-        "com.google.code.gson:gson:2.8.5"
-    )
-    implementation("io.reactivex.rxjava2:rxjava:" + rxVersion)
-    implementation("io.reactivex.rxjava2:rxandroid:" + versions.rx.get())
-    implementation(kotlin("stdlib"))
-    implementation(Deps.tidakAda)
-    implementation(compose.runtime)
-    implementation(project(":core"))
-    implementation(files("libs/x.aar"))
-}
-"""
-
-
-SCOPING_FIXTURE = """object V { const val x = "2" }
-object A {
-    object V { const val x = "1" }
-    const val d = "g:inner:${V.x}"
-    const val v = "1"
-    const val e = "g:rel:$v"
-    fun f() { val v = "9" }
-}
-const val v = "9"
-"""
-
-
-def _check_buildsrc_scoping() -> None:
-    """Rujukan dicari dari objek terdalam dulu; `val` lokal di fungsi dan objek satu baris (review FEI-151)."""
-    consts = {k: _expand(k, v, dict(_object_vals(SCOPING_FIXTURE))) for k, v in _object_vals(SCOPING_FIXTURE)}
-    assert consts["A.d"] == "g:inner:1" and consts["A.e"] == "g:rel:1" and consts["V.x"] == "2", consts
-    assert "A.f.v" not in consts and "A.v" in consts, "val lokal di fun bukan konstanta objek"
-    deps, _ = _module_deps('implementation(files("a.aar"), "g:n:1")\nadd("implementation", "g:m:2")\n'
-                           'implementation(gradleKotlinDsl())\nimplementation(getKey("AKIA_RAHASIA"))\n',
-                           BuildFile("b", {}), {}, {})
-    got = [(d.coord, d.version, d.why) for d in deps]
-    assert got[:2] == [("g:n", "1", None), ("g:m", "2", None)], got
-    unread = got[-1]
-    assert unread[2] == UNREADABLE and "RAHASIA" not in unread[0], "isi string disamarkan"
-
-
-def _check_legacy() -> None:
-    """Gaya lama buildSrc, dependensi beberapa baris, `"g:n:" + versi`, dan baris tak dikenali (FEI-151)."""
-    import tempfile
-    with tempfile.TemporaryDirectory() as t:
-        r = Path(t)
-        (r / "settings.gradle").write_text("include ':app'\n")
-        (r / "buildSrc/src/main/kotlin").mkdir(parents=True)
-        (r / "buildSrc/src/main/kotlin/Deps.kt").write_text(BUILDSRC_FIXTURE)
-        (r / "app").mkdir()
-        (r / "app/build.gradle").write_text("apply plugin: 'com.android.application'\next.rxVersion = '2.2.0'\n"
-                                            + LEGACY_APP)
-        res = collect(gradle_project.detect(r))
-        got = {(d.coord.split(":")[1], d.version, d.scope) for d in res["deps"]}
-        want = {("retrofit", "2.9.0", "apk"), ("okhttp", "4.9.0", "apk"), ("leakcanary-android", "2.12", "dev"),
-                ("gson", "2.8.5", "apk"), ("rxjava", "2.2.0", "apk")}
-        assert got == want, got ^ want
-        loc = {d.coord.split(":")[1]: d.location for d in res["deps"]}
-        assert loc["retrofit"] == loc["okhttp"] == "buildSrc/src/main/kotlin/Deps.kt", loc
-        assert loc["gson"] == loc["rxjava"] == "app/build.gradle", "versi di build file itu sendiri"
-        unc = {d.coord: d.why for d in res["uncertain"]}
-        assert unc.get("io.reactivex.rxjava2:rxandroid") == "versi dari ekspresi", unc
-        assert unc.get("org.jetbrains.kotlin:kotlin-stdlib") == "versi mengikuti plugin Kotlin", unc
-        unread = sorted(c for c, why in unc.items() if why == UNREADABLE)
-        assert unread == ["implementation: Deps.tidakAda)", "implementation: compose.runtime)"], unread
-        assert not any("project(" in c or "files(" in c for c in unc), "modul sendiri / file lokal bukan library"
-        assert "a:b" not in str(unc), "konstanta bernama sama di dua objek tetap dibedakan per objek"
-
-
-NOT_DEPENDENCY = """android {
-    defaultConfig {
-        renderscriptTargetApi = 26
-        buildConfigField(
-            "String", "URL",
-            "\\"${System.getenv("BASE_URL") ?: ""}\\""
-        )
-    }
-    lint { disable 'RestrictedApi', 'ExportedReceiver' }
-}
-ksp {
-    arg("room.schemaLocation", "x")
-}
-configurations { testImplementation.exclude group: "org.conscrypt", module: "conscrypt-android" }
-dependencies {
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.ui)
-}
-"""
-
-
-def _check_not_dependency() -> None:
-    """Blok / properti bernama mirip konfigurasi bukan baris dependensi; kutip bersarang tak menyambung file."""
-    deps, used = _module_deps(NOT_DEPENDENCY, BuildFile("app/build.gradle.kts", {}), {}, {})
-    assert deps == [] and used == {"androidx.core.ktx": "apk", "androidx.ui": "apk"}, (deps, used)
-
-
-def _selfcheck() -> None:
-    _check_scopes()
-    _check_not_dependency()
-    _check_notations()
-    _check_legacy()
-    _check_buildsrc_scoping()
-    _check_collect()
-    print("gradle_libs selfcheck OK")
-
-
-if __name__ == "__main__":
-    _selfcheck()

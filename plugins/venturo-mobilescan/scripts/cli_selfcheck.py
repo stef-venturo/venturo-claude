@@ -91,11 +91,11 @@ def _check_native_source_modules() -> None:
 
 def _check_library_modules() -> None:
     """Celah library: OSV Pub (pubspec.lock) dan Maven (library Gradle, FEI-151)."""
-    import gradle_libs
+    import gradle_libs_check
     import maven_version
     import osv
     maven_version._selfcheck()
-    gradle_libs._selfcheck()
+    gradle_libs_check._selfcheck()
     osv._selfcheck()
 
 

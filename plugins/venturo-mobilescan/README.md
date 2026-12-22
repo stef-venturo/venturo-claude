@@ -116,8 +116,13 @@ dibagikan ke tester atau klien; celah di alat build diberi keterangan bahwa yang
 (bisa menyisipkan kode ke APK atau mencuri kunci rilis).
 
 Gaya lama `buildSrc` (`implementation(Deps.retrofit)` dengan konstanta `const val` di `buildSrc`), dependensi yang
-ditulis di beberapa baris, dan `"group:nama:" + versi` ikut dibaca. Baris dependensi yang bentuknya tidak dikenali
-tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek". Lokasi temuan menunjuk ke file tempat
+ditulis di beberapa baris, `"group:nama:" + versi`, konfigurasi lama (`compile`, `testCompile`, `provided`), map
+Groovy satu tingkat (`ext.deps = [okhttp: "..."]`), script yang di-apply (`apply from: 'deps.gradle'`), version
+catalog lain yang didaftarkan di settings, dan modul JVM yang dipakai app lewat `project(':x')` / `projects.x` ikut
+dibaca. Baris dependensi yang bentuknya tidak dikenali
+tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek", begitu juga version catalog yang rusak dan
+script yang di-apply tetapi tidak bisa dibaca (URL, di luar repo). Versi yang diubah lewat `resolutionStrategy`
+(`eachDependency { useVersion(...) }`) tidak terbaca tanpa menjalankan Gradle. Lokasi temuan menunjuk ke file tempat
 versi ditulis (`buildSrc`, `gradle.properties`, version catalog, atau build file).
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:

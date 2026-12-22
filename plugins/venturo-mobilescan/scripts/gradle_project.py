@@ -28,9 +28,11 @@ MAX_DEPTH = 3   # modul Gradle biasanya 1-2 tingkat (app/, feature/login/); lebi
 TEST_SOURCE_SETS = re.compile(r"^(test|androidTest|testFixtures)([A-Z]\w*)?$")   # flavor `testing` tetap ikut APK
 # plugin Secrets Gradle: isi file ini masuk BuildConfig/manifest, jadi ikut APK
 SECRETS_PLUGIN_FILES = ("secrets.properties", "local.defaults.properties")
-_STRING = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+# string tanpa penutup dianggap berakhir di ujung baris, komentar `/*` tanpa penutup di ujung file: pola selalu
+# cocok sekali jalan, jadi file jahat (`\"` berulang, `/*` berulang) tidak membuat waktu baca kuadratik
+_STRING = r""""(?:\\.|[^"\\\n])*(?:"|(?=\n)|\Z)|'(?:\\.|[^'\\\n])*(?:'|(?=\n)|\Z)"""
 # komentar di luar string saja: `"https://..."` dan glob `"**/*.jar"` bukan komentar
-_COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?\*/""", re.S)
+_COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?(?:\*/|\Z)""", re.S)
 # `id("com.android.application") apply false` di build file root hanya mendaftarkan plugin, tidak memasangnya
 _APPLY_FALSE = re.compile(r"""(?:\bid\s*\(?\s*["'][\w.\-]+["']\s*\)?|\balias\s*\(\s*libs\.plugins\.[\w.]+\s*\))"""
                           r"(?:\s*\bversion\b[^\n;}]*?)?\s*\bapply\s*\(?\s*false\s*\)?")   # hanya pernyataan itu
