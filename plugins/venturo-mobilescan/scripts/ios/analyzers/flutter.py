@@ -26,7 +26,8 @@ def _dart_facts(text: str, lines: list[str]) -> dict:
     for host, path in backend_urls(lines):
         if any(blocked in host for blocked in _HOST_BLOCK):
             continue
-        hosts.add(host)
+        if "{" not in host:
+            hosts.add(host)
         paths.append(path)
     # Keep standalone Dart paths and add back only paths from accepted hosts.
     relative_text = HTTP_URL_RE.sub(" ", text)
