@@ -117,7 +117,7 @@ def _check_notations() -> None:
             'implementation("a:eight:${v}") { exclude(group = "x") }\n'
             'implementation(libs.nine.asProvider())\n')
     cat = Catalog({"nine": ("x:nine", "9", None, "gradle/libs.versions.toml")})
-    deps, used = _module_deps(text, BuildFile("app/build.gradle.kts", {"v": "8"}), cat)
+    deps, used = _module_deps("dependencies {\n" + text + "}\n", BuildFile("app/build.gradle.kts", {"v": "8"}), cat)
     assert [(d.coord.split(":")[1], d.version) for d in deps] == [
         ("one", "1"), ("two", "2"), ("three", "3"), ("four", "4"), ("five", "5"), ("six", "6"), ("seven", "7"),
         ("eight", "8")], deps
@@ -181,8 +181,8 @@ def _check_buildsrc_scoping() -> None:
     consts = {k: _expand(k, v, dict(_object_vals(SCOPING_FIXTURE))) for k, v in _object_vals(SCOPING_FIXTURE)}
     assert consts["A.d"] == "g:inner:1" and consts["A.e"] == "g:rel:1" and consts["V.x"] == "2", consts
     assert "A.f.v" not in consts and "A.v" in consts, "val lokal di fun bukan konstanta objek"
-    deps, _ = _module_deps('implementation(files("a.aar"), "g:n:1")\nadd("implementation", "g:m:2")\n'
-                           'implementation(gradleKotlinDsl())\nimplementation(getKey("AKIA_RAHASIA"))\n',
+    deps, _ = _module_deps('dependencies {\nimplementation(files("a.aar"), "g:n:1")\nadd("implementation", "g:m:2")\n'
+                           'implementation(gradleKotlinDsl())\nimplementation(getKey("AKIA_RAHASIA"))\n}\n',
                            BuildFile("b", {}), Catalog())
     got = [(d.coord, d.version, d.why) for d in deps]
     assert got[:2] == [("g:n", "1", None), ("g:m", "2", None)], got
@@ -298,12 +298,50 @@ def _check_audit_gaps() -> None:
         shutil.rmtree(r)
 
 
+def _check_audit_round2() -> None:
+    """Audit ulang FEI-151: symlink keluar repo, nilai + ekspresi, baris non-dependensi, regex linear."""
+    import os
+    import shutil
+    import tempfile
+    import time
+    import gradle_sources
+    outside = Path(tempfile.mkdtemp())
+    (outside / "luar.gradle").write_text("dependencies { implementation 'evil:out:1.0' }\n")
+    (outside / "gradle.properties").write_text("v=9.9\n")
+    r = _repo({"settings.gradle": "include ':app', ':jvm'\n",
+               "app/build.gradle": APP + "ext.deps = [okhttp: 'com.sq:okhttp:4.0' + suffix]\n"
+                                   "android {\n  signingConfigs { release { storePassword 'ab:cd:ef'\n"
+                                   "    keyPassword 'u:p:1.0' } }\n  defaultConfig { renderscriptTargetApi 18 }\n}\n"
+                                   "kotlin { explicitApi() }\nconfigurations { compileClasspath += files('x') }\n"
+                                   "println 'x:y:1.0'\ndependencies {\n  implementation project(':jvm')\n"
+                                   "  implementation deps.okhttp\n  implementation \"a:b:$v\"\n}\n"})
+    os.symlink(outside / "gradle.properties", r / "app" / "gradle.properties")
+    (r / "jvm").mkdir()
+    os.symlink(outside / "luar.gradle", r / "jvm" / "build.gradle")
+    try:
+        res = collect(gradle_project.detect(r))
+        text = str(res)
+        for leaked in ("evil", "9.9", "ab:cd", "u:p", "x:y", "4.0"):
+            assert leaked not in text, (leaked, res)
+        unc = {d.coord: d.why for d in res["uncertain"]}
+        assert set(unc) == {"implementation: deps.okhttp", "a:b"}, unc
+    finally:
+        shutil.rmtree(r)
+        shutil.rmtree(outside)
+    for text in ("apply" + " " * HOSTILE_SIZE, "project(':" + "a:" * HOSTILE_SIZE + "')"):
+        start = time.monotonic()
+        gradle_sources.applied_scripts(Path("/x"), Path("/x"), text)
+        _module_deps(text, BuildFile("b", {}), Catalog())
+        assert time.monotonic() - start < 1, "regex apply / project tidak boleh kuadratik"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
     _check_notations()
     _check_legacy()
     _check_audit_gaps()
+    _check_audit_round2()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")

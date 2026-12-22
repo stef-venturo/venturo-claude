@@ -17,17 +17,19 @@ import gradle_project
 DEFAULT_CATALOG = "libs"
 MAX_APPLY_DEPTH = 3   # script yang meng-apply script lain; lebih dalam = tidak wajar
 SCRIPT_SUFFIXES = (".gradle", ".kts")
-_CATALOG_DECL = re.compile(r"""create\s*\(\s*["'](\w+)["']\s*\)\s*\{[^{}]*?from\s*\(\s*files\s*\(\s*["']([^"'\n]+)["']""")
-_APPLY_FROM = re.compile(r"""\bapply\s*\(?\s*from\s*[:=]\s*(?:(rootProject\.)?file\s*\(\s*)?["']([^"'\n]+)["']""")
-_PROJECT_REF = re.compile(r"""\bproject\s*\(\s*(?:path\s*[:=]\s*)?["'](:[\w\-.:]+)["']""")
-_TYPESAFE_REF = re.compile(r"\bprojects\.([A-Za-z]\w*(?:\.[A-Za-z]\w*)*)")   # projects.core.model (Gradle 7+)
+# kuantifier posesif (`*+`): spasi tidak bisa dibagi ulang di antara dua `\s*`, jadi tidak kuadratik pada input jahat
+_CATALOG_DECL = re.compile(r"""create\s*+\(\s*+["'](\w+)["']\s*+\)\s*+\{[^{}]*?from\s*+\(\s*+files\s*+\(\s*+["']([^"'\n]+)["']""")
+_APPLY_FROM = re.compile(r"""\bapply\s*+(?:\(\s*+)?from\s*+[:=]\s*+(?:(rootProject\.)?file\s*+\(\s*+)?["']([^"'\n]+)["']""")
+MAX_MODULE_PARTS = 6   # `:a:b:c`; path modul sepanjang ini tidak wajar
+_PROJECT_REF = re.compile(r"""\bproject\s*+\(\s*+(?:path\s*+[:=]\s*+)?["'](:[\w\-.:]{1,200})["']""")
+_TYPESAFE_REF = re.compile(r"(?<![\w.])projects\.([A-Za-z]\w*(?:\.[A-Za-z]\w*){0,5})")   # projects.core.model
 _ROOT_VARS = re.compile(r"\$\{?(?:rootDir|rootProject\.projectDir|rootProject\.rootDir)\}?")
 _PROJECT_VARS = re.compile(r"\$\{?(?:projectDir|project\.projectDir)\}?")
 
 
-def _read(p: Path) -> str:
+def _read(p: Path, root: Path) -> str:
     import gradle_libs
-    return gradle_libs._read(p)
+    return gradle_libs._read(p, root)
 
 
 def _inside(root: Path, p: Path) -> bool:
@@ -41,7 +43,7 @@ def catalog_files(root: Path) -> dict[str, Path]:
     """nama accessor -> file TOML. `libs` = `gradle/libs.versions.toml` kecuali settings mengubahnya."""
     out = {DEFAULT_CATALOG: root / gradle_project.CATALOG}
     for s in gradle_project.SETTINGS_FILES:
-        text = gradle_project.strip_comments(_read(root / s))
+        text = gradle_project.strip_comments(_read(root / s, root))
         for name, path in _CATALOG_DECL.findall(text):
             if _inside(root, root / path):
                 out[name] = root / path
@@ -73,7 +75,7 @@ def script_tree(root: Path, build_file: Path) -> tuple[list[Path], list[str]]:
     for _ in range(MAX_APPLY_DEPTH):
         nxt = []
         for f in level:
-            found, bad = applied_scripts(root, build_file.parent, _read(f))
+            found, bad = applied_scripts(root, build_file.parent, _read(f, root))
             unreadable += bad
             nxt += [p for p in found if p not in seen and p != build_file]
             seen += [p for p in found if p not in seen and p != build_file]
@@ -93,13 +95,16 @@ def project_modules(root: Path, dirs: list[Path]) -> list[Path]:
             continue
         scripts, _ = script_tree(root, bf)
         for f in (bf, *scripts):
-            text = gradle_project.strip_comments(_read(f))
-            refs = [[x for x in r.split(":") if x] for r in _PROJECT_REF.findall(text)]
-            refs += [r.split(".") for r in _TYPESAFE_REF.findall(text)]
-            for d in filter(None, (_module_path(root, parts) for parts in refs)):
-                if d not in out:
-                    out.append(d)
+            refs = _module_refs(gradle_project.strip_comments(_read(f, root)))
+            out += [d for d in filter(None, (_module_path(root, list(r)) for r in refs)) if d not in out]
     return out
+
+
+def _module_refs(text: str) -> list[tuple[str, ...]]:
+    """Path modul unik yang dirujuk: `project(':a:b')` -> ("a", "b"), `projects.coreModel` -> ("coreModel",)."""
+    refs = [tuple(x for x in r.split(":") if x) for r in _PROJECT_REF.findall(text)]
+    refs += [tuple(r.split(".")) for r in _TYPESAFE_REF.findall(re.sub(gradle_project._STRING, '""', text))]
+    return [r for r in dict.fromkeys(refs) if 0 < len(r) <= MAX_MODULE_PARTS]
 
 
 def _module_path(root: Path, parts: list[str]) -> Path | None:

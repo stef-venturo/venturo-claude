@@ -51,8 +51,8 @@ MAX_FILE_BYTES = 2 * 1024 * 1024   # build file / lockfile lebih besar = bukan f
 _COORD = r"([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)"
 # `implementation("g:n:v")`, `api 'g:n:v@aar'`, `debugImplementation(platform("g:n:v"))`, `implementation libs.x.y`
 # satu pernyataan (tanpa baris baru / `;` / kurung kurawal di luar string): `"implementation"(...)` Kotlin DSL ikut
-_DEP_STMT = re.compile(r"""^[ \t]*(?:["'](?P<quoted>\w+)["'](?=\()|(?P<bare>\w+))[ \t]*\(?[ \t]*"""
-                       r"""(?:(?:enforcedP|p)latform[ \t]*\([ \t]*)?(?P<rest>.*)$""")
+_DEP_STMT = re.compile(r"""^[ \t]*+(?:["'](?P<quoted>\w+)["'](?=\()|(?P<bare>\w+))[ \t]*+\(?[ \t]*+"""
+                       r"""(?:(?:enforcedP|p)latform[ \t]*+\([ \t]*+)?(?P<rest>.*)$""")
 _STRING = gradle_project._STRING
 # pemisah pernyataan di luar string; string utuh dipertahankan (isi `${x}` tidak terpotong)
 _STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
@@ -69,6 +69,9 @@ _NAME_REF = re.compile(r"^([A-Za-z_][\w.]*)[\s)]*$")   # `Deps.retrofit`, `retro
 _KOTLIN_MODULE = re.compile(r"""^kotlin\s*\(\s*["']([\w\-]+)["']""")   # kotlin("stdlib") -> kotlin-stdlib
 _CONCAT = re.compile(r"^\s*\+\s*(?:([A-Za-z_][\w.]*)(?![\w.(]))?")   # `+ nama` saja; `+ f()` = ekspresi
 MAX_JOIN = 10   # satu dependensi tak wajar ditulis lebih dari ini
+# nilai literal harus menutup pernyataan: `"4.0" + suffix` = ekspresi, tidak dibaca (bukan "4.0")
+_VALUE_END = r"""(?=[ \t]*(?:[\n;}]|$))"""
+_DEPENDENCIES_BLOCK = re.compile(rf"""(?P<string>{_STRING})|(?P<deps>\bdependencies[ \t\n]*+\{{)|(?P<brace>[{{}}])""")
 _NOT_CONFIG = frozenset({"id", "alias", "version", "because", "namespace", "group", "name", "classpath"})
 
 
@@ -81,8 +84,12 @@ class Dep:
     why: str | None = None   # alasan versi tak pasti
 
 
-def _read(p: Path) -> str:
+def _read(p: Path, root: Path) -> str:
+    """Isi file teks repo. File di luar `root` (lewat symlink / `..`) tidak dibaca: repo tak tepercaya tidak boleh
+    membuat scan membaca file lain di mesin, dan isinya tidak boleh masuk laporan."""
     try:
+        if not p.resolve().is_relative_to(root.resolve()):
+            return ""
         return p.read_text(errors="replace") if p.is_file() and p.stat().st_size <= MAX_FILE_BYTES else ""
     except OSError:
         return ""
@@ -115,14 +122,14 @@ def property_sources(root: Path, module_dir: Path | None = None) -> dict[str, tu
     out: dict[str, tuple[str, str]] = {}
     for d in dict.fromkeys(x for x in (root, module_dir) if x is not None):
         rel_props = (d / PROPERTIES).relative_to(root).as_posix()
-        for line in _read(d / PROPERTIES).splitlines():
+        for line in _read(d / PROPERTIES, root).splitlines():
             k, sep, v = line.partition("=")
             if sep and not k.lstrip().startswith(("#", "!")):
                 out[k.strip()] = (v.strip(), rel_props)
         bf = gradle_project._build_file(d)
         if bf:
             rel = bf.relative_to(root).as_posix()
-            out.update({k: (v, rel) for k, v in _build_file_values(strip_comments(_read(bf))).items()})
+            out.update({k: (v, rel) for k, v in _build_file_values(strip_comments(_read(bf, root))).items()})
     return out
 
 
@@ -136,9 +143,9 @@ def _build_file_values(text: str) -> dict[str, str]:
     dibuang: lebih baik tak terbaca daripada mengambil nilai dari tempat yang salah."""
     pairs = [m.groups() for m in re.finditer(
         r"""(?:\b(?:val|var|def|String)\s+|\bext\.|\bextra\[\s*["']|\bset\(\s*["'])"""
-        r"""([A-Za-z_]\w*)["']?\s*\]?\s*[=,]\s*["']([^"'$\n]+)["']""", text)]
+        r"""([A-Za-z_]\w*)["']?\s*\]?\s*[=,]\s*["']([^"'$\n]+)["']\)?""" + _VALUE_END, text)]
     for block in re.findall(r"\bext\s*\{([^{}]*)\}", text):
-        pairs += re.findall(r"""^\s*([A-Za-z_]\w*)\s*=\s*["']([^"'$\n]+)["']""", block, re.M)
+        pairs += re.findall(r"""^\s*([A-Za-z_]\w*)\s*=\s*["']([^"'$\n]+)["']""" + _VALUE_END, block, re.M)
     pairs += _map_values(text)
     values: dict[str, set] = {}
     for k, v in pairs:
@@ -150,9 +157,10 @@ def _build_file_values(text: str) -> dict[str, str]:
 def _map_values(text: str) -> list[tuple[str, str]]:
     """Gaya Groovy lama: `deps.okhttp = "..."` dan map satu tingkat `ext.deps = [okhttp: "g:n:$ver"]` ->
     ("deps.okhttp", nilai). Map bersarang tidak dibaca (barisnya muncul sebagai tak dikenali)."""
-    pairs = re.findall(r"""(?<![\w.])([A-Za-z_]\w*(?:\.\w+)+)\s*=\s*["']([^"'\n]+)["']""", text)
+    pairs = re.findall(r"""(?<![\w.])([A-Za-z_]\w*(?:\.\w+)+)\s*=\s*["']([^"'\n]+)["']""" + _VALUE_END, text)
     for name, body in re.findall(r"""\b([A-Za-z_][\w.]*)\s*=\s*\[([^\[\]]*)\]""", text):
-        pairs += [(f"{name}.{k}", v) for k, v in re.findall(r"""\b(\w+)\s*:\s*["']([^"'\n]*)["']""", body)]
+        pairs += [(f"{name}.{k}", v) for k, v in
+                  re.findall(r"""\b(\w+)\s*:\s*["']([^"'\n]*)["'](?=\s*(?:,|$))""", body.strip())]
     return pairs
 
 
@@ -228,10 +236,10 @@ class Catalog:
         return ("" if head == gradle_sources.DEFAULT_CATALOG else f"{head}."), rest
 
 
-def _toml(path: Path) -> dict | None:
+def _toml(path: Path, root: Path) -> dict | None:
     """Isi TOML; None = rusak (dilaporkan, bukan dianggap kosong)."""
     try:
-        data = tomllib.loads(_read(path))
+        data = tomllib.loads(_read(path, root))
     except tomllib.TOMLDecodeError:
         return None
     return data if isinstance(data, dict) else None
@@ -265,7 +273,7 @@ def catalog(root: Path) -> Catalog:
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix() if gradle_sources._inside(root, path) else path.name
-        data = _toml(path)
+        data = _toml(path, root)
         if data is None:
             problems.append(Dep(f"version catalog {rel}", None, "unknown", rel, CATALOG_UNREADABLE))
             continue
@@ -402,13 +410,32 @@ def _catalog_keys(rest: str, cat: Catalog) -> list[str] | None:
     return keys if keys and all(k in cat.libs for k in keys) else None
 
 
+def dependency_spans(text: str) -> list[tuple[int, int]]:
+    """Rentang isi setiap blok `dependencies { ... }` (bersarang ikut). Hanya di sini baris dibaca sebagai
+    dependensi: `storePassword "a:b:c"` atau `renderscriptTargetApi 18` di blok lain bukan library."""
+    spans, stack = [], []
+    for m in _DEPENDENCIES_BLOCK.finditer(text):
+        if m.group("deps"):
+            stack.append((True, m.end()))
+        elif m.group("brace") == "{":
+            stack.append((False, m.start()))
+        elif m.group("brace") and stack:
+            is_deps, start = stack.pop()
+            if is_deps:
+                spans.append((start, m.start()))
+    return spans + [(start, len(text)) for is_deps, start in stack if is_deps]   # blok tak ditutup
+
+
 def _module_deps(text: str, bf: BuildFile, cat: Catalog) -> tuple[list[Dep], dict[str, str]]:
-    """(dependensi literal + baris tak dikenali, alias catalog -> scope) dari satu build file."""
+    """(dependensi literal + baris tak dikenali, alias catalog -> scope) dari blok dependencies satu build file."""
     deps, used = [], {}
     text = join_open_parens(strip_comments(text))
     in_buildscript = re.search(r"\bbuildscript\s*\{", text) is not None
-    for stmt in _STATEMENT.findall(text):
-        parsed = _dependency_stmt(stmt, in_buildscript)
+    spans = dependency_spans(text)
+    for m in _STATEMENT.finditer(text):
+        if not any(a <= m.start() < b for a, b in spans):
+            continue
+        parsed = _dependency_stmt(m.group(0), in_buildscript)
         if parsed is None:
             continue
         config, scope, rest = parsed
@@ -471,7 +498,7 @@ def buildsrc_constants(root: Path) -> dict[str, tuple[str, str]]:
     for p in sorted(base.rglob("*.kt")):
         if "build" in p.relative_to(base).parts[:-1]:
             continue
-        for k, v in _object_vals(strip_comments(_read(p))):
+        for k, v in _object_vals(strip_comments(_read(p, root))):
             values.setdefault(k, set()).add(v)
             where.setdefault(k, p.relative_to(root).as_posix())
     consts = {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
@@ -498,7 +525,7 @@ def _convention_used(root: Path) -> dict[str, str]:
         for p in sorted(base.rglob("*")):
             if "build" in p.relative_to(base).parts[:-1] or p.suffix not in (".kt", ".kts", ".gradle", ".groovy"):
                 continue
-            text = _read(p)
+            text = _read(p, root)
             if p.name in gradle_project.BUILD_FILES:
                 for a in re.findall(r"\blibs\.([\w.]+?)(?:\.get\(\))?\s*\)", text):
                     used.setdefault(a, "build")
@@ -516,10 +543,10 @@ def _lock_scope(configs: str) -> str:
     return "dev" if runtime or any(_is_dev_config(c) for c in names) else "build"
 
 
-def lockfile_deps(path: Path, rel: str, scope_override: str | None = None) -> list[Dep]:
+def lockfile_deps(path: Path, root: Path, scope_override: str | None = None) -> list[Dep]:
     """Baris `group:name:versi=konfigurasi,...` gradle.lockfile; `empty=...` dilewati."""
-    out = []
-    for line in _read(path).splitlines():
+    out, rel = [], path.relative_to(root).as_posix()
+    for line in _read(path, root).splitlines():
         left, sep, configs = line.strip().partition("=")
         parts = left.split(":")
         if not sep or len(parts) != GAV_PARTS or left.startswith("#"):
@@ -551,7 +578,7 @@ def _sources(root: Path, d: Path, consts: dict, scripts: list[Path]) -> BuildFil
     applied = {}
     for p in scripts:
         rel = p.relative_to(root).as_posix()
-        applied.update({k: (v, rel) for k, v in _build_file_values(strip_comments(_read(p))).items()})
+        applied.update({k: (v, rel) for k, v in _build_file_values(strip_comments(_read(p, root))).items()})
     sources = {**consts, **applied, **property_sources(root, d)}
     return BuildFile("", {k: v for k, (v, _) in sources.items()}, {k: f for k, (_, f) in sources.items()})
 
@@ -577,7 +604,7 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
                 continue
             parsed.add(f)
             rel = f.relative_to(root).as_posix()
-            found, aliases = _module_deps(_read(f), replace(base, rel=rel), cat)
+            found, aliases = _module_deps(_read(f, root), replace(base, rel=rel), cat)
             deps += found
             for a, s in aliases.items():
                 used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
@@ -589,9 +616,9 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
 
 def _locked_deps(root: Path, dirs: list[Path]) -> tuple[list[Dep], list[Path]]:
     locks = [d / LOCKFILE for d in dirs if (d / LOCKFILE).is_file()]
-    deps = [x for p in locks for x in lockfile_deps(p, p.relative_to(root).as_posix())]
+    deps = [x for p in locks for x in lockfile_deps(p, root)]
     if (root / BUILDSCRIPT_LOCKFILE).is_file():
-        deps += lockfile_deps(root / BUILDSCRIPT_LOCKFILE, BUILDSCRIPT_LOCKFILE, "build")
+        deps += lockfile_deps(root / BUILDSCRIPT_LOCKFILE, root, "build")
     return deps, locks
 
 
