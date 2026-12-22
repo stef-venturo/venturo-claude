@@ -44,10 +44,21 @@ JS_FRAMEWORKS = {"react-native": "react-native", "expo": "react-native", "@capac
 WRAPPER_DIR, CORDOVA_PLATFORMS = "android", "platforms"   # <app>/android/ atau <app>/platforms/android/ (Cordova)
 
 
+def inside(root: Path, p: Path) -> bool:
+    """`p` benar-benar di dalam `root` setelah symlink / `..` diikuti. File repo tak tepercaya yang menunjuk ke
+    luar repo tidak boleh dibaca."""
+    try:
+        return p.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
 def _catalog_table(root: Path, name: str) -> dict:
     """Tabel [name] version catalog; rusak / bukan tabel = {} (file repo tak tepercaya, jangan crash)."""
     p = root / CATALOG
     try:
+        if not inside(root, p):   # symlink keluar repo: jangan dibaca
+            return {}
         table = tomllib.loads(p.read_text(errors="replace")).get(name, {}) if p.is_file() else {}
     except (tomllib.TOMLDecodeError, OSError):
         return {}
@@ -100,6 +111,12 @@ def gradle_root(start: Path, stop: Path | None = None) -> Path | None:
     return None
 
 
+def _module_kind_at(root: Path, d: Path, aliases: dict[str, str]) -> str | None:
+    """Jenis modul folder `d`; build file yang menunjuk ke luar repo (symlink) tidak dibaca."""
+    bf = _build_file(d)
+    return module_kind(bf.read_text(errors="replace"), aliases) if bf and inside(root, bf) else None
+
+
 def modules(root: Path) -> dict[str, str]:
     """Modul Android di bawah root: path relatif -> "app" / "library". Modul non-Android dilewati."""
     aliases = _plugin_aliases(root)
@@ -110,8 +127,7 @@ def modules(root: Path) -> dict[str, str]:
         # nama folder berkarakter kontrol (mis. escape ANSI) tak boleh sampai ke terminal / laporan
         dirs[:] = [] if depth >= MAX_DEPTH else sorted(x for x in dirs if x not in SKIP_DIRS
                                                        and not x.startswith(".") and x.isprintable())
-        bf = _build_file(d)
-        kind = module_kind(bf.read_text(errors="replace"), aliases) if bf else None
+        kind = _module_kind_at(root, d, aliases)
         # root hanya dihitung bila modul app (project satu modul); plugin lain di root bukan modul Android
         if kind and (depth or kind == "app"):
             out[d.relative_to(root).as_posix()] = kind

@@ -16,6 +16,7 @@ import gradle_project
 
 DEFAULT_CATALOG = "libs"
 MAX_APPLY_DEPTH = 3   # script yang meng-apply script lain; lebih dalam = tidak wajar
+MAX_APPLY_REFS = 50   # rujukan apply per file; file berisi ribuan apply = tidak wajar, sisanya diringkas
 SCRIPT_SUFFIXES = (".gradle", ".kts")
 # kuantifier posesif (`*+`): spasi tidak bisa dibagi ulang di antara dua `\s*`, jadi tidak kuadratik pada input jahat
 _CATALOG_DECL = re.compile(r"""create\s*+\(\s*+["'](\w+)["']\s*+\)\s*+\{[^{}]*?from\s*+\(\s*+files\s*+\(\s*+["']([^"'\n]+)["']""")
@@ -53,7 +54,10 @@ def catalog_files(root: Path) -> dict[str, Path]:
 def applied_scripts(root: Path, module_dir: Path, text: str) -> tuple[list[Path], list[str]]:
     """(script yang bisa dibaca, rujukan yang tidak bisa: URL / variabel lain / di luar repo / tidak ada)."""
     found, unreadable = [], []
-    for m in _APPLY_FROM.finditer(gradle_project.strip_comments(text)):
+    matches = list(_APPLY_FROM.finditer(gradle_project.strip_comments(text)))
+    if len(matches) > MAX_APPLY_REFS:
+        unreadable.append(f"{len(matches) - MAX_APPLY_REFS} rujukan lain (tidak wajar, tidak dibaca)")
+    for m in matches[:MAX_APPLY_REFS]:
         raw = m.group(2)
         path = _PROJECT_VARS.sub(str(module_dir), _ROOT_VARS.sub(str(root), raw))
         target = Path(path) if Path(path).is_absolute() else (root if m.group(1) else module_dir) / path

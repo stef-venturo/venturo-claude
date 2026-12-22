@@ -213,7 +213,7 @@ def _check_legacy() -> None:
         assert unc.get("io.reactivex.rxjava2:rxandroid") == "versi dari ekspresi", unc
         assert unc.get("org.jetbrains.kotlin:kotlin-stdlib") == "versi mengikuti plugin Kotlin", unc
         unread = sorted(c for c, why in unc.items() if why == UNREADABLE)
-        assert unread == ["implementation: Deps.tidakAda)", "implementation: compose.runtime)"], unread
+        assert unread == ["implementation: Deps.tidakAda", "implementation: compose.runtime"], unread
         assert not any("project(" in c or "files(" in c for c in unc), "modul sendiri / file lokal bukan library"
         assert "a:b" not in str(unc), "konstanta bernama sama di dua objek tetap dibedakan per objek"
 
@@ -324,7 +324,8 @@ def _check_audit_round2() -> None:
         for leaked in ("evil", "9.9", "ab:cd", "u:p", "x:y", "4.0"):
             assert leaked not in text, (leaked, res)
         unc = {d.coord: d.why for d in res["uncertain"]}
-        assert set(unc) == {"implementation: deps.okhttp", "a:b"}, unc
+        assert set(unc) == {"implementation: deps.okhttp", "a:b", "jvm/build.gradle"}, unc
+        assert "luar repo" in unc["jvm/build.gradle"], "file lewat symlink keluar repo dilaporkan, tidak dibaca"
     finally:
         shutil.rmtree(r)
         shutil.rmtree(outside)
@@ -335,6 +336,52 @@ def _check_audit_round2() -> None:
         assert time.monotonic() - start < 1, "regex apply / project tidak boleh kuadratik"
 
 
+def _check_audit_round3() -> None:
+    """Audit putaran 3: ekspresi versi, lockfile tak terbaca bukan "lengkap", dependencies.add di luar blok,
+    kode convention plugin, penugasan ulang, ukuran file."""
+    import os
+    import shutil
+    import tempfile
+    import time
+    outside = Path(tempfile.mkdtemp())
+    (outside / "gradle.lockfile").write_text("evil:lock:1.0=releaseRuntimeClasspath\n")
+    r = _repo({
+        "settings.gradle": "include ':app'\n",
+        "gradle/libs.versions.toml": '[libraries]\nconv = "c:conv:1.0"\n',
+        "build-logic/convention/build.gradle.kts": 'dependencies { compileOnly("tool:agp:8.0") }\n',
+        "build-logic/convention/src/main/kotlin/AndroidConvention.kt":
+            'fun apply() { dependencies { add("implementation", libs.findLibrary("conv").get())\n'
+            '  add("implementation", "lit:conv:2.0") } }\n',
+        "app/build.gradle": APP + "def v = '1.0'\nv = '2.0'\ndef w = '1.0'\nw = hitung()\n"
+                            "dependencies() {\n  implementation 'e:plus:1.0' + suffix\n"
+                            "  implementation 'e:snap:' + v + '-SNAPSHOT'\n  implementation \"e:repl:1.0\".replace('1', '2')\n"
+                            "  implementation group: 'e', name: 'map', version: '1.0' + x\n"
+                            "  implementation \"e:reass:$v\"\n  implementation \"e:call:$w\"\n"
+                            "  println 'p:q:1.0'\n}\ndependencies.add('api', 'e:add:1.0')\n",
+    })
+    os.symlink(outside / "gradle.lockfile", r / "app" / "gradle.lockfile")
+    try:
+        res = collect(gradle_project.detect(r))
+        exact = {(d.coord, d.version, d.scope) for d in res["deps"]}
+        assert {("e:add", "1.0", "apk"), ("tool:agp", "8.0", "build"), ("lit:conv", "2.0", "apk"),
+                ("c:conv", "1.0", "apk")} <= exact, exact
+        unc = {d.coord: d.why for d in res["uncertain"]}
+        for coord in ("e:plus", "e:snap", "e:repl", "e:map"):
+            assert unc.get(coord) == "versi dari ekspresi", (coord, unc)
+        assert "e:reass" in unc and "e:call" in unc, "nilai yang diubah ulang tidak ditebak"
+        assert not any(c.startswith("p:q") for c, _, _ in exact) and "p:q" not in unc, "println bukan library"
+        assert res["coverage"] == "direct" and not res["lockfiles"] and "evil" not in str(res), \
+            "lockfile lewat symlink keluar repo tidak dibaca dan tidak membuat cakupan 'lengkap'"
+        assert "luar repo" in unc.get("app/gradle.lockfile", ""), unc
+    finally:
+        shutil.rmtree(r)
+        shutil.rmtree(outside)
+    big = "dependencies { implementation 'a:b:1.0' }\n" * HOSTILE_SIZE   # ~1,7 MB, banyak blok
+    start = time.monotonic()
+    _module_deps(big, BuildFile("b", {}), Catalog())
+    assert time.monotonic() - start < 2, "banyak blok dependencies tetap linear"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
@@ -342,6 +389,7 @@ def _selfcheck() -> None:
     _check_legacy()
     _check_audit_gaps()
     _check_audit_round2()
+    _check_audit_round3()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")

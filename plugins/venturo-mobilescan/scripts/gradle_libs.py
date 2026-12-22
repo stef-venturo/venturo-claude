@@ -16,6 +16,7 @@ Baris dependensi yang bentuknya tidak dikenali tidak dibuang diam-diam: masuk da
 """
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -37,6 +38,7 @@ UNREADABLE = "baris dependensi tidak dikenali, library ini tidak dicek"
 CATALOG_UNREADABLE = "file TOML rusak, library di dalamnya tidak dicek"
 CATALOG_ENTRY_UNREADABLE = "entri version catalog tidak dikenali, library ini tidak dicek"
 SCRIPT_UNREADABLE = "script yang di-apply tidak terbaca, library di dalamnya tidak dicek"
+FILE_SKIPPED = "file tidak dibaca ({}), library di dalamnya tidak dicek"
 MAX_SNIPPET = 80   # potongan baris dependensi tak dikenali yang tampil di laporan
 BUILDSRC = "buildSrc"
 # bukan dependensi Maven (modul sendiri, file lokal, API Gradle)
@@ -46,7 +48,8 @@ _ADD_CALL = re.compile(r"""^[ \t]*add[ \t]*\([ \t]*["'](\w+)["'][ \t]*,[ \t]*(.+
 LOCKFILE, BUILDSCRIPT_LOCKFILE = "gradle.lockfile", "buildscript-gradle.lockfile"
 CONVENTION_DIRS = ("build-logic", "buildSrc")   # convention plugin: dependensinya alat build
 PROPERTIES = "gradle.properties"
-MAX_FILE_BYTES = 2 * 1024 * 1024   # build file / lockfile lebih besar = bukan file build wajar, dilewati
+MB = 1024 * 1024
+MAX_FILE_BYTES = 2 * MB   # build file / lockfile lebih besar = bukan file build wajar, dilaporkan tidak dibaca
 
 _COORD = r"([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)"
 # `implementation("g:n:v")`, `api 'g:n:v@aar'`, `debugImplementation(platform("g:n:v"))`, `implementation libs.x.y`
@@ -60,19 +63,28 @@ _BLOCK_SPLIT = re.compile(rf"({_STRING})|([{{}};])")
 _STRING_COORD = re.compile(rf"""["']{_COORD}(?::(?P<version>[^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
                         r"""(?:\s*,\s*version\s*[:=]\s*["']([^"']+)["'])?""")
-_ACCESSOR = re.compile(r"^(\w+\.(?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s)]*$")   # libs.x, deps.y
+_ACCESSOR = re.compile(r"^(\w+\.(?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s),]*$")   # libs.x, deps.y
 # flavor `testing` / `debugger` bukan source set tes / debug: setelah awalan harus huruf besar atau habis
 _DEV_PREFIX = re.compile(r"^(?:test|androidTest|testFixtures|debug)(?![a-z])")
 _FIND_LIBRARY = re.compile(r"""find(Library|Bundle)\s*\(\s*["']([\w.\-]+)["']\s*\)""")
+_FIND_ACCESSOR = re.compile(r"""^(?P<head>\w+)\.find(?P<kind>Library|Bundle)\(\s*+["'](?P<alias>[\w.\-]+)["']\s*+\)"""
+                            r"""(?:\.get\(\))?[\s),]*$""")
+# kode convention plugin: `val bom = libs.findLibrary("x").get()` lalu `implementation(platform(bom))`
+_LOCAL_FIND = re.compile(r"""\bval\s++(\w+)\s*+=\s*+(\w+\.find(?:Library|Bundle)\(\s*+["'][\w.\-]+["']\s*+\)(?:\.get\(\))?)""")
 _VAR = re.compile(r"^\$\{?([A-Za-z_][\w.]*)\}?$")
 _NAME_REF = re.compile(r"^([A-Za-z_][\w.]*)[\s)]*$")   # `Deps.retrofit`, `retrofitDep` (konstanta / val)
 _KOTLIN_MODULE = re.compile(r"""^kotlin\s*\(\s*["']([\w\-]+)["']""")   # kotlin("stdlib") -> kotlin-stdlib
-_CONCAT = re.compile(r"^\s*\+\s*(?:([A-Za-z_][\w.]*)(?![\w.(]))?")   # `+ nama` saja; `+ f()` = ekspresi
+_EXPR_TAIL = re.compile(r"^\s*+(?:\+|\.[A-Za-z_])")   # string diikuti `+ ...` / `.replace(..)` = ekspresi
+_CONCAT_VAR = re.compile(r"^\s*+\+\s*+([A-Za-z_][\w.]*+)(?![\w.(])\s*+(?:[),]|$)")   # `+ nama` lalu selesai
+EXPRESSION = "versi dari ekspresi"
 MAX_JOIN = 10   # satu dependensi tak wajar ditulis lebih dari ini
 # nilai literal harus menutup pernyataan: `"4.0" + suffix` = ekspresi, tidak dibaca (bukan "4.0")
 _VALUE_END = r"""(?=[ \t]*(?:[\n;}]|$))"""
-_DEPENDENCIES_BLOCK = re.compile(rf"""(?P<string>{_STRING})|(?P<deps>\bdependencies[ \t\n]*+\{{)|(?P<brace>[{{}}])""")
-_NOT_CONFIG = frozenset({"id", "alias", "version", "because", "namespace", "group", "name", "classpath"})
+_DEPENDENCIES_BLOCK = re.compile(rf"""(?P<string>{_STRING})|(?P<deps>\bdependencies[ \t\n]*+(?:\([ \t\n]*+\)[ \t\n]*+)?\{{)"""
+                                 r"""|(?P<brace>[{}])""")
+_DEPENDENCIES_CALL = re.compile(r"^[ \t]*+(?:project\.)?dependencies\.")   # dependencies.add(..) di luar blok
+_NOT_CONFIG = frozenset({"id", "alias", "version", "because", "namespace", "group", "name", "classpath", "println",
+                         "print", "exclude", "logger", "require", "check"})
 
 
 @dataclass(frozen=True)
@@ -88,11 +100,27 @@ def _read(p: Path, root: Path) -> str:
     """Isi file teks repo. File di luar `root` (lewat symlink / `..`) tidak dibaca: repo tak tepercaya tidak boleh
     membuat scan membaca file lain di mesin, dan isinya tidak boleh masuk laporan."""
     try:
-        if not p.resolve().is_relative_to(root.resolve()):
-            return ""
-        return p.read_text(errors="replace") if p.is_file() and p.stat().st_size <= MAX_FILE_BYTES else ""
+        return "" if skip_reason(p, root) else p.read_text(errors="replace")
     except OSError:
         return ""
+
+
+def skip_reason(p: Path, root: Path) -> str | None:
+    """Alasan file yang ada tidak dibaca (dilaporkan sebagai tak pasti, bukan dilewati diam-diam). None = dibaca."""
+    if not gradle_project.inside(root, p):
+        return "menunjuk ke luar repo"
+    try:
+        return None if not p.is_file() or p.stat().st_size <= MAX_FILE_BYTES else \
+            f"lebih dari {MAX_FILE_BYTES // MB} MB"
+    except OSError:
+        return "tidak bisa dibuka"
+
+
+def _skipped(p: Path, root: Path) -> list[Dep]:
+    """Entri tak pasti untuk file build / script / lockfile yang ada tapi tidak dibaca."""
+    reason = skip_reason(p, root)
+    rel = p.relative_to(root).as_posix() if reason else ""
+    return [Dep(rel[:MAX_SNIPPET], None, "unknown", rel, FILE_SKIPPED.format(reason))] if reason else []
 
 
 strip_comments = gradle_project.strip_comments   # komentar di luar string (`"**/*.jar"` tetap utuh)
@@ -146,12 +174,22 @@ def _build_file_values(text: str) -> dict[str, str]:
         r"""([A-Za-z_]\w*)["']?\s*\]?\s*[=,]\s*["']([^"'$\n]+)["']\)?""" + _VALUE_END, text)]
     for block in re.findall(r"\bext\s*\{([^{}]*)\}", text):
         pairs += re.findall(r"""^\s*([A-Za-z_]\w*)\s*=\s*["']([^"'$\n]+)["']""" + _VALUE_END, block, re.M)
-    pairs += _map_values(text)
+    pairs += _map_values(text) + _reassignments(text)
     values: dict[str, set] = {}
     for k, v in pairs:
         values.setdefault(re.sub(r"^(?:project\.|rootProject\.)?ext\.", "", k), set()).add(v)
-    flat = {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
+    flat = {k: next(iter(v)) for k, v in values.items() if len(v) == 1 and None not in v}
     return {k: _expand(k, v, flat) for k, v in flat.items()}
+
+
+def _reassignments(text: str) -> list[tuple[str, str | None]]:
+    """Penugasan ulang `v = "2.0"` / `v = hitung()` setelah `def v = "1.0"`: literal ikut dihitung (nilai ganda =
+    dibuang), selain literal = None (nama itu tak terbaca). Tanpa ini `$v` terbaca 1.0 padahal nilainya berubah."""
+    out = []
+    for name, rhs in re.findall(r"""^[ \t]*+([A-Za-z_]\w*+)[ \t]*+=(?![=~])[ \t]*+([^\n]*)$""", text, re.M):
+        lit = re.fullmatch(r"""["']([^"'$\n]*)["'][ \t;]*""", rhs)
+        out.append((name, lit.group(1) if lit else None))
+    return out
 
 
 def _map_values(text: str) -> list[tuple[str, str]]:
@@ -291,6 +329,8 @@ def _literals(rest: str, props: dict[str, str]) -> list[tuple[str, str | None, s
     if rest[:1] in "\"'":
         return [_string_coord(m, rest, props) for m in _STRING_COORD.finditer(rest)]
     if (m := _MAP_COORD.search(rest)):
+        if _EXPR_TAIL.match(rest[m.end():]):   # version: "1.0" + x
+            return [(f"{m.group(1)}:{m.group(2)}", None, EXPRESSION)]
         return [_coord_version(*m.groups(), props)]
     if (k := _KOTLIN_MODULE.match(rest)):
         return [(f"org.jetbrains.kotlin:kotlin-{k.group(1)}", None, "versi mengikuti plugin Kotlin")]
@@ -300,13 +340,16 @@ def _literals(rest: str, props: dict[str, str]) -> list[tuple[str, str | None, s
 
 
 def _string_coord(m: re.Match, rest: str, props: dict[str, str]) -> tuple[str, str | None, str | None]:
+    """Koordinat string. Disambung / diolah lagi (`"g:n:1.0" + x`, `"g:n:" + v + "-SNAPSHOT"`, `.replace(..)`)
+    = versi dari ekspresi, tidak ditebak. Hanya `"g:n:" + versiVar` (berdiri sendiri) yang dicari nilainya."""
     g, n, v = m.groups()
-    concat = _CONCAT.match(rest[m.end():])
-    if v or not concat:
+    tail = rest[m.end():]
+    if not _EXPR_TAIL.match(tail):
         return _coord_version(g, n, v, props)
-    if concat.group(1):   # "g:n:" + versiVar
-        return _coord_version(g, n, "${" + concat.group(1) + "}", props)
-    return f"{g}:{n}", None, "versi dari ekspresi"
+    var = _CONCAT_VAR.match(tail)
+    if var and not v:
+        return _coord_version(g, n, "${" + var.group(1) + "}", props)
+    return f"{g}:{n}", None, EXPRESSION
 
 
 def _coord_version(g: str, n: str, v: str | None, props: dict[str, str]) -> tuple[str, str | None, str | None]:
@@ -345,7 +388,7 @@ def join_open_parens(text: str) -> str:
 def _unreadable(config: str, rest: str, scope: str, rel: str) -> Dep:
     """Baris tak dikenali untuk laporan. Isi string disamarkan: baris build file bisa memuat secret / URL berkredensial,
     dan laporan dibagikan ke tim. Bentuk pemanggilannya cukup untuk menemukan barisnya."""
-    masked = re.sub(_STRING, '"…"', rest)
+    masked = re.sub(_STRING, '"…"', rest).rstrip(") ")
     snippet = "".join(c for c in f"{config}: {masked}" if c.isprintable())[:MAX_SNIPPET]
     return Dep(snippet, None, scope, rel, UNREADABLE)
 
@@ -397,10 +440,20 @@ def _rest_deps(config: str, scope: str, rest: str, bf: BuildFile) -> list[Dep]:
     return [Dep(coord, version, scope, where, why) for coord, version, why in found]
 
 
+def _find_as_accessor(rest: str, cat: Catalog) -> str:
+    """`libs.findLibrary("x").get()` (kode convention plugin) -> `libs.x`; bentuk lain dikembalikan apa adanya."""
+    find = _FIND_ACCESSOR.match(rest)
+    if not find:
+        return rest
+    head, kind, alias = find.group("head"), find.group("kind"), find.group("alias")
+    head = head if head in cat.names else gradle_sources.DEFAULT_CATALOG
+    return f"{head}.{'bundles.' if kind == 'Bundle' else ''}{_norm_alias(alias)}"
+
+
 def _catalog_keys(rest: str, cat: Catalog) -> list[str] | None:
     """Kunci library catalog yang dirujuk (`libs.x`, `libs.bundles.y`, `deps.z`). None = bukan rujukan catalog
     yang ada (mis. `libs` map Groovy, alias yang tidak ada): diteruskan ke pembaca biasa, tidak dibuang."""
-    acc = _ACCESSOR.match(rest)
+    acc = _ACCESSOR.match(_find_as_accessor(rest, cat))
     split = cat.key(acc.group(1)) if acc else None
     if not split:
         return None
@@ -423,7 +476,24 @@ def dependency_spans(text: str) -> list[tuple[int, int]]:
             is_deps, start = stack.pop()
             if is_deps:
                 spans.append((start, m.start()))
-    return spans + [(start, len(text)) for is_deps, start in stack if is_deps]   # blok tak ditutup
+    spans += [(start, len(text)) for is_deps, start in stack if is_deps]   # blok tak ditutup
+    return _merge_spans(spans)
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Rentang bersarang / bertumpuk digabung dan diurutkan: pencarian per pernyataan cukup bisect."""
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _in_spans(pos: int, spans: list[tuple[int, int]], starts: list[int]) -> bool:
+    i = bisect.bisect_right(starts, pos) - 1
+    return i >= 0 and pos < spans[i][1]
 
 
 def _module_deps(text: str, bf: BuildFile, cat: Catalog) -> tuple[list[Dep], dict[str, str]]:
@@ -432,13 +502,19 @@ def _module_deps(text: str, bf: BuildFile, cat: Catalog) -> tuple[list[Dep], dic
     text = join_open_parens(strip_comments(text))
     in_buildscript = re.search(r"\bbuildscript\s*\{", text) is not None
     spans = dependency_spans(text)
+    starts = [a for a, _ in spans]
+    local = dict(_LOCAL_FIND.findall(text))
     for m in _STATEMENT.finditer(text):
-        if not any(a <= m.start() < b for a, b in spans):
-            continue
-        parsed = _dependency_stmt(m.group(0), in_buildscript)
+        stmt = m.group(0)
+        if not _in_spans(m.start(), spans, starts):
+            if not _DEPENDENCIES_CALL.match(stmt):
+                continue
+            stmt = _DEPENDENCIES_CALL.sub("", stmt)   # dependencies.add("api", ..) / dependencies.implementation(..)
+        parsed = _dependency_stmt(stmt, in_buildscript)
         if parsed is None:
             continue
         config, scope, rest = parsed
+        rest = local.get(rest.rstrip("), "), rest)
         if (keys := _catalog_keys(rest, cat)) is not None:
             for a in keys:
                 used[a] = max(scope, used.get(a, scope), key=SCOPE_RANK.__getitem__)
@@ -514,24 +590,37 @@ def _origin(rest: str, origins: dict[str, str]) -> str | None:
     return None
 
 
-def _convention_used(root: Path) -> dict[str, str]:
-    """Alias catalog yang dipakai convention plugin: `findLibrary("x")` di kode plugin = ditambahkan ke modul
-    (dianggap ikut APK), `libs.x` di build file build-logic = classpath plugin itu sendiri (alat build)."""
-    used: dict[str, str] = {}
+def _convention_files(root: Path) -> list[Path]:
+    """File build-logic / buildSrc: build file-nya sendiri + kode convention plugin (.kt, .gradle.kts)."""
+    out = []
     for d in CONVENTION_DIRS:
         base = root / d
-        if not base.is_dir():
+        if base.is_dir():
+            out += [p for p in sorted(base.rglob("*")) if p.suffix in (".kt", ".kts", ".gradle", ".groovy")
+                    and "build" not in p.relative_to(base).parts[:-1]]
+    return out
+
+
+def _convention_deps(root: Path, cat: Catalog, consts: dict) -> tuple[list[Dep], dict[str, str]]:
+    """Dependensi dari build-logic / buildSrc. Build file-nya = classpath plugin (alat build); kode convention plugin
+    (`dependencies { add("implementation", libs.findLibrary("x").get()) }`, literal) = ditambahkan ke modul app,
+    scope menurut konfigurasinya. `findLibrary("x")` di luar blok dependencies tetap dihitung ikut APK."""
+    deps, used = [], {}
+    base = BuildFile("", {k: v for k, (v, _) in consts.items()}, {k: f for k, (_, f) in consts.items()})
+    for p in _convention_files(root):
+        if (skipped := _skipped(p, root)):
+            deps += skipped
             continue
-        for p in sorted(base.rglob("*")):
-            if "build" in p.relative_to(base).parts[:-1] or p.suffix not in (".kt", ".kts", ".gradle", ".groovy"):
-                continue
-            text = _read(p, root)
-            if p.name in gradle_project.BUILD_FILES:
-                for a in re.findall(r"\blibs\.([\w.]+?)(?:\.get\(\))?\s*\)", text):
-                    used.setdefault(a, "build")
-            for _kind, a in _FIND_LIBRARY.findall(text):
-                used[_norm_alias(a)] = "apk"
-    return used
+        text, rel = _read(p, root), p.relative_to(root).as_posix()
+        found, aliases = _module_deps(text, replace(base, rel=rel), cat)
+        if p.name in gradle_project.BUILD_FILES:
+            found, aliases = [replace(x, scope="build") for x in found], {a: "build" for a in aliases}
+        for _kind, a in _FIND_LIBRARY.findall(text):
+            aliases[_norm_alias(a)] = "apk"
+        deps += found
+        for a, s in aliases.items():
+            used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
+    return deps, used
 
 
 def _lock_scope(configs: str) -> str:
@@ -587,9 +676,9 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
     """Dependensi yang ditulis di build file dan script yang di-apply (literal) + version catalog (pemakaian dari
     build file / build-logic). Yang tidak terbaca (catalog rusak, script di luar repo) masuk sebagai tak pasti."""
     cat = catalog(root)
-    deps: list[Dep] = list(cat.problems)
-    used = _convention_used(root)
     consts = buildsrc_constants(root)
+    deps, used = _convention_deps(root, cat, consts)
+    deps = list(cat.problems) + deps
     root_bf = gradle_project._build_file(root)
     root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
     parsed: set[Path] = set()
@@ -603,6 +692,9 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
             if f in parsed:
                 continue
             parsed.add(f)
+            if (skipped := _skipped(f, root)):
+                deps += skipped
+                continue
             rel = f.relative_to(root).as_posix()
             found, aliases = _module_deps(_read(f, root), replace(base, rel=rel), cat)
             deps += found
@@ -615,8 +707,12 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
 
 
 def _locked_deps(root: Path, dirs: list[Path]) -> tuple[list[Dep], list[Path]]:
-    locks = [d / LOCKFILE for d in dirs if (d / LOCKFILE).is_file()]
-    deps = [x for p in locks for x in lockfile_deps(p, root)]
+    """(library dari lockfile + lockfile yang tidak terbaca, lockfile yang benar-benar dibaca). Lockfile yang tidak
+    dibaca tidak boleh membuat cakupan tertulis "lengkap"."""
+    present = [d / LOCKFILE for d in dirs if (d / LOCKFILE).is_file()]
+    deps = [x for p in present for x in _skipped(p, root)]
+    locks = [p for p in present if not skip_reason(p, root)]
+    deps += [x for p in locks for x in lockfile_deps(p, root)]
     if (root / BUILDSCRIPT_LOCKFILE).is_file():
         deps += lockfile_deps(root / BUILDSCRIPT_LOCKFILE, root, "build")
     return deps, locks
