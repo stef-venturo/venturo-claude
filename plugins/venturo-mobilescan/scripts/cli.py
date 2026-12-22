@@ -334,13 +334,14 @@ def scan_source(repo: Path, use_gitleaks: bool = True) -> dict | None:
         return rep
     rep["config"] = (source_config.scan(project.root, project.app_module) if project.app_module
                      else {"found": False, "reason": LIBRARY_REPO_REASON})
-    rep["libraries"] = {"ran": False, "reason": GRADLE_LIBS_REASON}
+    rep["libraries"] = osv.scan_gradle(project)   # library Gradle vs DB OSV Maven lokal; tanpa jaringan
     return rep
 
 
+LIB_COVERAGE = {"direct": "hanya library langsung, tanpa gradle.lockfile library turunan tidak dicek",
+                "lockfile": "lengkap dari gradle.lockfile"}
 LIBRARY_REPO_REASON = ("repo library Android (tanpa modul com.android.application): yang dicek hanya secret "
                        "dan file kredensial; konfigurasi app dicek di repo app yang memakainya")
-GRADLE_LIBS_REASON = "celah library Gradle belum dicek (dukungan dependensi Gradle menyusul)"
 
 
 def _git_toplevel(repo: Path) -> Path | None:
@@ -567,6 +568,8 @@ def print_source_summary(rep: dict) -> None:
            if cfg["found"] else f"  konfigurasi Android dilewati: {cfg['reason']}")
     lib = rep["libraries"]
     status(f"  library: {len(lib['findings'])} celah dikenal dari {lib['checked']} paket"
+           + (f" ({LIB_COVERAGE[lib['coverage']]})" if lib.get("coverage") else "")
+           + (f", {len(lib['uncertain'])} library tidak dicek (versi tak pasti / baris tak dikenali)" if lib.get("uncertain") else "")
            + (f"  PERINGATAN: {lib['warning']}" if lib.get("warning") else "")
            if lib["ran"] else f"  library TIDAK dicek: {lib['reason']}")
     if history_line(rep.get("previous_scan")):
@@ -656,18 +659,23 @@ def build_parser() -> argparse.ArgumentParser:
                     help="scan kebocoran dari repo Flutter atau Android Gradle (gitleaks riwayat+file tanpa membaca nilai "
                          "secret, file kredensial ter-commit, konfigurasi Android)")
     ap.add_argument("--update-osv", action="store_true",
-                    help="unduh database celah library Dart (OSV, ~25 KB) ke ~/.venturo; hanya bila user setuju")
+                    help="unduh database celah library (OSV Pub ~25 KB untuk Flutter, Maven ~10 MB untuk Gradle) "
+                         "ke ~/.venturo; hanya bila user setuju")
     ap.add_argument("--selfcheck", action="store_true", help="tes aturan classifier + renderer, tanpa APK")
     ap.add_argument("-V", "--version", action="version", version=f"mobilescan {VERSION}")
     return ap
 
 
 def update_osv() -> int:
+    """Unduh DB OSV Pub (Flutter) dan Maven (Gradle). Satu gagal tidak membatalkan yang lain."""
     import osv
-    res = osv.update_db()
-    print(f"database OSV: {res['advisories']} advisory -> {res['path']}" if res["ok"]
-          else f"database OSV gagal diunduh: {res['reason']}", file=sys.stderr if not res["ok"] else sys.stdout)
-    return 0 if res["ok"] else 2
+    failed = False
+    for eco in osv.DB_PATHS:
+        res = osv.update_db(eco)
+        failed = failed or not res["ok"]
+        print(f"database OSV {eco}: {res['advisories']} advisory -> {res['path']}" if res["ok"]
+              else f"database OSV {eco} gagal diunduh: {res['reason']}", file=sys.stderr if not res["ok"] else sys.stdout)
+    return 2 if failed else 0
 
 
 def resolve_apk_arg(target: Path) -> Path | None:

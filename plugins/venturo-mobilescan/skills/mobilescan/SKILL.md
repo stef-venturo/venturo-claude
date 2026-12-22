@@ -92,7 +92,7 @@ Repo hampir selalu ada; APK rilis belum tentu sudah di-build. Aturannya:
   user modul mana, lalu `--source <repo>/<modul>`. Pesan "folder Android dari repo Flutter" -> jalankan ulang
   ke root repo Flutter yang disebut; "dari app React Native / Cordova/Ionic/Capacitor" -> repo itu belum
   didukung `--source`, scan APK saja. `source.gradle.app_module=null` = repo library: hanya
-  secret dan file kredensial yang dicek. Celah library Gradle belum dicek (`libraries.ran=false`). Temuan kode bersumber
+  secret dan file kredensial yang dicek. Temuan kode bersumber
   `dex-strings`, lokasinya "DEX (kode Kotlin/Java)": petakan ke kelas Kotlin/Java dengan mencari string
   atau API yang disebut di bukti, karena nama kelas di APK rilis sudah diacak R8.
 - **Cek repo dulu sebelum scan apa pun**: kalau folder kerja (atau induknya sampai root git) berisi
@@ -200,7 +200,8 @@ Kebocoran secret di repo bisa critical dan tidak terlihat dari APK, jadi setelah
    berisi password): `grep -ohE "applicationId(Suffix)?[[:space:]=]*[\"'][A-Za-z0-9_.]+[\"']" <file gradle>`.
    - Cocok: jalankan **perintah gabungan** (APK + `--source`) tanpa bertanya. Repo yang baru ketemu
      setelah scan APK (di luar folder kerja) memang perlu menjalankan ulang sebagai perintah gabungan.
-   - Ketemu tapi beda / `applicationId` berupa variabel: tanya "Ini repo app tersebut?"
+   - Ketemu tapi beda / `applicationId` berupa variabel: tanya "Ini repo app tersebut?" (mesin sendiri
+     membaca variabel dari `gradle.properties` / `val` gradle; `package_match` di laporan gabungan jadi acuan).
 3. Tidak ketemu: tanya **sekali**: "Ada source code app ini? Tunjuk foldernya; secret di
    repo dan riwayat git wajib dicek." Kalau user bilang tidak ada, tulis di laporan
    "source tidak dicek".
@@ -266,15 +267,27 @@ Isi `source-<repo>.json`:
   muncul di APK (manifest merger), jadi scan APK tetap perlu.
   Kunci penanda tangan **tidak** dinilai dari gradle (signingConfig debug di gradle sering tak
   sama dengan APK rilis); itu dicek mesin dari sertifikat APK.
-- `libraries`: paket di `pubspec.lock` yang punya celah dikenal (database OSV, offline).
+- `libraries`: library dengan celah dikenal (database OSV, offline): `pubspec.lock` (Flutter) atau
+  library Gradle (native, `ecosystem: "Maven"`).
   Tiap temuan: paket, versi, id advisory + `url`, severity + `cvss` resmi advisory, versi
   `fixed`. Perbaikannya: naikkan paket ke versi `fixed` (sebut kalau itu major version baru).
   - `ran=false` + `needs_download=true`: database belum ada. **Tanya user dulu**: "Boleh unduh
-    database celah library Dart dari OSV (sekitar 25 KB, osv-vulnerabilities.storage.googleapis.com)?"
+    database celah library dari OSV (Pub sekitar 25 KB dan Maven sekitar 10 MB,
+    osv-vulnerabilities.storage.googleapis.com)?"
     Kalau setuju: `"$PY" "${CLAUDE_PLUGIN_ROOT}/scripts/cli.py" --update-osv`, lalu ulangi
     Langkah 2. Kalau menolak atau gagal: tulis "library tidak dicek", **bukan** aman.
   - `warning` (database lebih dari 30 hari): sebutkan, dan tawarkan unduh ulang dengan izin yang sama.
   - `unparsed_versions`: paket yang versinya tak bisa dibandingkan, jadi **tidak dicek**. Sebutkan namanya.
+  - Repo Gradle: `coverage="direct"` = tanpa `gradle.lockfile`, hanya library yang ditulis langsung yang
+    dicek; **wajib** disebut, "0 celah" bukan berarti aman. `coverage="lockfile"` = library turunan ikut.
+    `uncertain` = library yang versinya tak pasti (BOM, variabel, rentang), tidak dicek; sebut jumlahnya.
+    Tiap temuan punya `scope` (`apk`, `unknown` = pemakaian tak terlihat, dinilai seperti apk, `dev` = tes /
+    build debug, `build` = alat build) dan `location` (file tempat versi ditulis, yang diubah saat perbaikan).
+    Severity selalu resmi advisory. `dev` / `build` diberi `scope_note`: `dev` ikut APK debug bila APK itu
+    dibagikan ke tester / klien; `build` mengancam mesin build / CI (bisa menyisipkan kode ke APK atau mencuri
+    kunci rilis). Sampaikan keterangan itu, jangan menyebutnya "tidak berbahaya".
+    `uncertain` dengan alasan "baris dependensi tidak dikenali" = baris di build file yang tidak terbaca; sebutkan
+    agar user mengecek library itu manual.
 
 **Cara membaca `ships_in_apk`** (sudah dihitung script dari path + `assets:` pubspec):
 - `lib/**` dikompilasi ke `libapp.so`; file di `flutter: assets:` (mis. `.env` untuk

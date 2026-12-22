@@ -28,7 +28,11 @@ MAX_DEPTH = 3   # modul Gradle biasanya 1-2 tingkat (app/, feature/login/); lebi
 TEST_SOURCE_SETS = re.compile(r"^(test|androidTest|testFixtures)([A-Z]\w*)?$")   # flavor `testing` tetap ikut APK
 # plugin Secrets Gradle: isi file ini masuk BuildConfig/manifest, jadi ikut APK
 SECRETS_PLUGIN_FILES = ("secrets.properties", "local.defaults.properties")
-_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+# string tanpa penutup dianggap berakhir di ujung baris, komentar `/*` tanpa penutup di ujung file: pola selalu
+# cocok sekali jalan, jadi file jahat (`\"` berulang, `/*` berulang) tidak membuat waktu baca kuadratik
+_STRING = r""""(?:\\.|[^"\\\n])*(?:"|(?=\n)|\Z)|'(?:\\.|[^'\\\n])*(?:'|(?=\n)|\Z)"""
+# komentar di luar string saja: `"https://..."` dan glob `"**/*.jar"` bukan komentar
+_COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?(?:\*/|\Z)""", re.S)
 # `id("com.android.application") apply false` di build file root hanya mendaftarkan plugin, tidak memasangnya
 _APPLY_FALSE = re.compile(r"""(?:\bid\s*\(?\s*["'][\w.\-]+["']\s*\)?|\balias\s*\(\s*libs\.plugins\.[\w.]+\s*\))"""
                           r"(?:\s*\bversion\b[^\n;}]*?)?\s*\bapply\s*\(?\s*false\s*\)?")   # hanya pernyataan itu
@@ -40,10 +44,21 @@ JS_FRAMEWORKS = {"react-native": "react-native", "expo": "react-native", "@capac
 WRAPPER_DIR, CORDOVA_PLATFORMS = "android", "platforms"   # <app>/android/ atau <app>/platforms/android/ (Cordova)
 
 
+def inside(root: Path, p: Path) -> bool:
+    """`p` benar-benar di dalam `root` setelah symlink / `..` diikuti. File repo tak tepercaya yang menunjuk ke
+    luar repo tidak boleh dibaca."""
+    try:
+        return p.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
 def _catalog_table(root: Path, name: str) -> dict:
     """Tabel [name] version catalog; rusak / bukan tabel = {} (file repo tak tepercaya, jangan crash)."""
     p = root / CATALOG
     try:
+        if not inside(root, p):   # symlink keluar repo: jangan dibaca
+            return {}
         table = tomllib.loads(p.read_text(errors="replace")).get(name, {}) if p.is_file() else {}
     except (tomllib.TOMLDecodeError, OSError):
         return {}
@@ -66,9 +81,14 @@ def catalog_versions(root: Path) -> dict[str, str]:
             if isinstance(v, (str, int)) and not isinstance(v, bool)}
 
 
+def strip_comments(text: str) -> str:
+    """Buang komentar `//` dan `/* */` di luar string."""
+    return _COMMENT_OUTSIDE_STRING.sub(lambda m: m.group(1) or "", text)
+
+
 def module_kind(build_text: str, aliases: dict[str, str]) -> str | None:
     """"app", "library", atau None dari isi build.gradle(.kts) (komentar dibuang dulu)."""
-    text = _APPLY_FALSE.sub("", _COMMENT.sub("", build_text))
+    text = _APPLY_FALSE.sub("", strip_comments(build_text))
     ids = set(re.findall(r"""(?:\bid\s*\(?\s*|\bapply\s*\(?\s*plugin\s*[:=]\s*)["']([\w.\-]+)["']""", text))
     ids |= {aliases.get(a, "") for a in re.findall(r"\balias\s*\(\s*libs\.plugins\.([\w.]+)", text)}
     # convention plugin build-logic (mis. `nowinandroid.android.application`) membungkus plugin AGP yang sama
@@ -91,6 +111,53 @@ def gradle_root(start: Path, stop: Path | None = None) -> Path | None:
     return None
 
 
+# `project(':core').projectDir = file('modules/core')` / `File(rootDir, "x")` / `file("$rootDir/x")` di settings
+_PROJECT_DIR = re.compile(r"""\bproject\s*+\(\s*+["'](:?[\w\-.:]{1,200})["']\s*+\)\s*+\.\s*+projectDir\s*+=\s*+([^\n;]*)""")
+_ANY_PROJECT_DIR = re.compile(r"\bprojectDir\s*+=(?!=)")
+DYNAMIC_PROJECT_DIR = "(projectDir diatur dinamis di settings, mis. children.each)"
+_DIR_BASE = re.compile(r"""\$\{?(?:rootDir|settingsDir|rootProject\.projectDir)\}?/""")
+
+
+def _project_dir(root: Path, rhs: str) -> Path | None:
+    """Folder dari sisi kanan `projectDir = ...`. Hanya path literal (boleh diawali rootDir / settingsDir) di dalam
+    repo; selain itu None (dilaporkan, bukan ditebak)."""
+    lit = re.search(r"""["']([^"'\n]+)["']""", rhs)
+    if not lit or re.search(r"\+|\.\s*(?:resolve|toPath)", rhs):
+        return None
+    path = _DIR_BASE.sub("", lit.group(1))
+    if "$" in path:
+        return None
+    d = (root / path) if not Path(path).is_absolute() else Path(path)
+    return d if inside(root, d) and d.is_dir() else None
+
+
+def custom_module_dirs(root: Path) -> tuple[dict[str, Path], list[str]]:
+    """Modul yang foldernya diatur di settings (`projectDir`): (path Gradle `:a:b` -> folder, path yang foldernya
+    tidak bisa dibaca: variabel, di luar repo, atau tidak ada)."""
+    found, unresolved = {}, []
+    for s in SETTINGS_FILES:
+        p = root / s
+        text = strip_comments(p.read_text(errors="replace")) if p.is_file() and inside(root, p) else ""
+        literal = [(m.start(), m.end()) for m in _PROJECT_DIR.finditer(text)]
+        for path, rhs in _PROJECT_DIR.findall(text):
+            key = path if path.startswith(":") else f":{path}"
+            d = _project_dir(root, rhs)
+            if d is None:
+                unresolved.append(key)
+            else:
+                found[key] = d
+        # `children.each { it.projectDir = ... }` dan bentuk dinamis lain: modulnya tidak bisa ditentukan
+        if any(not any(a <= m.start() < b for a, b in literal) for m in _ANY_PROJECT_DIR.finditer(text)):
+            unresolved.append(DYNAMIC_PROJECT_DIR)
+    return found, list(dict.fromkeys(unresolved))
+
+
+def _module_kind_at(root: Path, d: Path, aliases: dict[str, str]) -> str | None:
+    """Jenis modul folder `d`; build file yang menunjuk ke luar repo (symlink) tidak dibaca."""
+    bf = _build_file(d)
+    return module_kind(bf.read_text(errors="replace"), aliases) if bf and inside(root, bf) else None
+
+
 def modules(root: Path) -> dict[str, str]:
     """Modul Android di bawah root: path relatif -> "app" / "library". Modul non-Android dilewati."""
     aliases = _plugin_aliases(root)
@@ -101,11 +168,20 @@ def modules(root: Path) -> dict[str, str]:
         # nama folder berkarakter kontrol (mis. escape ANSI) tak boleh sampai ke terminal / laporan
         dirs[:] = [] if depth >= MAX_DEPTH else sorted(x for x in dirs if x not in SKIP_DIRS
                                                        and not x.startswith(".") and x.isprintable())
-        bf = _build_file(d)
-        kind = module_kind(bf.read_text(errors="replace"), aliases) if bf else None
+        kind = _module_kind_at(root, d, aliases)
         # root hanya dihitung bila modul app (project satu modul); plugin lain di root bukan modul Android
         if kind and (depth or kind == "app"):
             out[d.relative_to(root).as_posix()] = kind
+    return {**_custom_modules(root, aliases), **out}
+
+
+def _custom_modules(root: Path, aliases: dict[str, str]) -> dict[str, str]:
+    """Modul Android yang foldernya diatur `projectDir` di settings (bisa lebih dalam dari MAX_DEPTH)."""
+    out = {}
+    for d in custom_module_dirs(root)[0].values():
+        rel = d.resolve().relative_to(root.resolve()).as_posix()
+        if (kind := _module_kind_at(root, d, aliases)) and rel != ROOT_MODULE:
+            out[rel] = kind
     return out
 
 
@@ -216,6 +292,8 @@ def _check_plugin_forms() -> None:
     assert module_kind('plugins { id("com.android.dynamic-feature") }', {}) == "library", "dynamic feature"
     assert module_kind('plugins { id("nowinandroid.android.feature") }', {}) == "library", "convention feature"
     assert module_kind('fooId("com.android.application")', {}) is None, "bukan pemanggilan id()"
+    assert module_kind('implementation(fileTree(mapOf("include" to listOf("**/*.jar"))))\n'
+                       'plugins { id("com.android.application") }\n/* catatan */', {}) == "app", "glob bukan komentar"
     assert not TEST_SOURCE_SETS.match("testing") and not TEST_SOURCE_SETS.match("testnet"), "flavor test*"
     assert TEST_SOURCE_SETS.match("testDebug") and TEST_SOURCE_SETS.match("androidTestStagingDebug")
     with tempfile.TemporaryDirectory() as t:

@@ -51,13 +51,19 @@ def _counts(findings):
     return c
 
 
+def _cvss_label(vector: str | None) -> str:
+    """Versi CVSS dari vektornya (`CVSS:3.1/...` -> v3.1): skor resmi advisory library bisa v3. Default v4.0."""
+    m = re.match(r"CVSS:(\d\.\d)/", vector or "")
+    return f"CVSS v{m.group(1)}" if m else "CVSS v4.0"
+
+
 def _cvss_line(cv):
-    """Skor CVSS v4.0 + vektor + dasar penilaian. Aturan bersyarat = peringatan, bukan skor temuan."""
+    """Skor CVSS + vektor + dasar penilaian. Aturan bersyarat = peringatan, bukan skor temuan."""
     if not cv:
         return ""
     head = (f'<b>Peringatan:</b> bila aturan aksesnya ternyata terbuka, skornya CVSS {cv["score"]} '
             f'({esc(SEV_LABEL.get(cv["band"], cv["band"]))}).' if cv.get("conditional")
-            else f'<b>CVSS v4.0 {cv["score"]}</b> ({esc(SEV_LABEL.get(cv["band"], cv["band"]))}).')
+            else f'<b>{_cvss_label(cv.get("vector"))} {cv["score"]}</b> ({esc(SEV_LABEL.get(cv["band"], cv["band"]))}).')
     return (f'<p class="cvss{" warn" if cv.get("conditional") else ""}">{head} {esc(cv.get("basis", ""))}'
             f'<br><code>{esc(cv["vector"])}</code></p>')
 
@@ -710,6 +716,9 @@ def _selfcheck():
     _check_cards(out)
     _check_posture(out)
     _check_notices(data, out)
+    assert _cvss_label("CVSS:3.1/AV:N/AC:L") == "CVSS v3.1" and _cvss_label("CVSS:4.0/AV:N") == "CVSS v4.0", \
+        "label versi CVSS mengikuti vektor (skor advisory library bisa v3)"
+    assert _cvss_label(None) == _cvss_label("v") == "CVSS v4.0"
     print("selfcheck OK")
 
 
