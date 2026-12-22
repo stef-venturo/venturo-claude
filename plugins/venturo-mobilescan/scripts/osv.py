@@ -26,7 +26,6 @@ DOWNLOAD_TIMEOUT = 30            # detik tanpa data masuk (bukan total); gagal =
 # batas atas menolak isi aneh: Pub asli ~25 KB, Maven ~10 MB (Des 2026) dan terus bertambah
 MAX_DB_BYTES = {"Pub": 5 * 1024 * 1024, "Maven": 40 * 1024 * 1024}
 DB_PATHS = {"Pub": DB_PATH, "Maven": MAVEN_DB_PATH}
-NON_APK_CAP = "low"   # celah di library tes / alat build tidak bisa diserang lewat APK: severity dibatasi
 GHSA_LEVEL = {"CRITICAL": "critical", "HIGH": "high", "MODERATE": "medium", "LOW": "low"}
 _VERSION_RX = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 
@@ -196,14 +195,9 @@ def scan(app: Path, db: Path = DB_PATH, now: float | None = None) -> dict:
     return _result(len(pkgs), advisories, age, findings, skipped)
 
 
-def _cap(sev: str) -> str:
-    order = ["info", "low", "medium", "high", "critical"]
-    return order[min(order.index(sev), order.index(NON_APK_CAP))] if sev in order else sev
-
-
 def scan_gradle(project, db: Path = MAVEN_DB_PATH, now: float | None = None) -> dict:
     """Library repo Gradle (gradle_libs) dengan DB OSV Maven lokal. Tidak menyentuh jaringan.
-    Library yang tidak ikut APK (tes / alat build) tetap dilaporkan, severity dibatasi `NON_APK_CAP`."""
+    Severity selalu resmi advisory; library tes / alat build diberi keterangan siapa yang terancam (`scope_note`)."""
     import gradle_libs
     libs = gradle_libs.collect(project)
     base = {"ecosystem": "Maven", "coverage": libs["coverage"], "lockfiles": libs["lockfiles"],
@@ -223,7 +217,7 @@ def _advisories_for(advisories: list[dict], names: set[str]) -> list[dict]:
 
 
 def _maven_findings(advisories: list[dict], deps: list) -> tuple[list[dict], set]:
-    """Cocokkan per versi unik (satu library bisa muncul dengan beberapa versi); severity non-APK dibatasi."""
+    """Cocokkan per versi unik (satu library bisa muncul dengan beberapa versi)."""
     import gradle_libs
     import maven_version
     relevant = _advisories_for(advisories, {d.coord for d in deps})   # saring sekali, dipindai ulang per versi
@@ -237,10 +231,9 @@ def _maven_findings(advisories: list[dict], deps: list) -> tuple[list[dict], set
         where = {d.coord: d for d in group}
         for f in hits:
             d = where[f["package"]]
-            ships = gradle_libs.SCOPE_RANK[d.scope] >= gradle_libs.SCOPE_RANK["unknown"]
-            findings.append({**f, "severity": f["severity"] if ships else _cap(f["severity"]),
-                             "official_severity": f["severity"], "scope": d.scope,
-                             "scope_label": gradle_libs.SCOPE_LABEL[d.scope], "location": d.location})
+            findings.append({**f, "scope": d.scope, "scope_label": gradle_libs.SCOPE_LABEL[d.scope],
+                             "location": d.location,
+                             **({"scope_note": gradle_libs.SCOPE_NOTE[d.scope]} if d.scope in gradle_libs.SCOPE_NOTE else {})})
     return findings, skipped
 
 
@@ -314,10 +307,10 @@ def _check_gradle() -> None:
             z.writestr("c.json", json.dumps(adv("GHSA-okhttp", "com.squareup.okhttp3:okhttp", "4.9.2")))
         rep = scan_gradle(project, db)
         got = [(f["id"], f["severity"], f["scope"], f["location"]) for f in rep["findings"]]
-        assert got == [("GHSA-junit", "low", "dev", "app/build.gradle"),
-                       ("GHSA-jsoup", "critical", "apk", "app/build.gradle")], got
+        assert got == [("GHSA-junit", "critical", "dev", "app/build.gradle"),
+                       ("GHSA-jsoup", "critical", "apk", "app/build.gradle")], "severity resmi, tidak diturunkan"
         assert rep["checked"] == len(("jsoup", "junit", "okhttp")), rep
-        assert rep["findings"][0]["official_severity"] == "critical", rep
+        assert "debug" in rep["findings"][0]["scope_note"] and "scope_note" not in rep["findings"][1], rep
 
 
 if __name__ == "__main__":

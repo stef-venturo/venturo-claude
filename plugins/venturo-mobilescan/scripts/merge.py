@@ -89,10 +89,7 @@ def secret_items(rep: dict) -> list[dict]:
 
 def _library_basis(f: dict) -> str:
     basis = "Skor resmi advisory (" + f["cvss"]["version"].replace("_", " ") + ")."
-    if f.get("official_severity") and f["official_severity"] != f["severity"]:
-        basis += (f" Severity resmi {f['official_severity']}, dibatasi ke {f['severity']} karena library ini "
-                  f"{f['scope_label']}.")
-    return basis
+    return f"{basis} {f['scope_note']}" if f.get("scope_note") else basis
 
 
 def library_items(lib: dict) -> list[dict]:
@@ -106,7 +103,7 @@ def library_items(lib: dict) -> list[dict]:
         "location": f.get("location") or lib.get("location") or "pubspec.lock", "evidence": f"{f['id']} ({f['url']})",
         "remediation": ("Naikkan ke versi " + " / ".join(f["fixed"])) if f["fixed"] else "Belum ada versi perbaikan; cari pengganti paket.",
         **({"cvss": {"score": f["cvss"]["score"], "vector": f["cvss"]["vector"],
-                     "band": f.get("official_severity", f["severity"]), "basis": _library_basis(f)}} if f.get("cvss") else {}),
+                     "band": f["severity"], "basis": _library_basis(f)}} if f.get("cvss") else {}),
     } for f in lib.get("findings") or []]
 
 

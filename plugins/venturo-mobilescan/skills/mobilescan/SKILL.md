@@ -283,7 +283,11 @@ Isi `source-<repo>.json`:
     `uncertain` = library yang versinya tak pasti (BOM, variabel, rentang), tidak dicek; sebut jumlahnya.
     Tiap temuan punya `scope` (`apk`, `unknown` = pemakaian tak terlihat, dinilai seperti apk, `dev` = tes /
     build debug, `build` = alat build) dan `location` (file tempat versi ditulis, yang diubah saat perbaikan).
-    `dev` / `build`: severity dibatasi Low (`official_severity` = nilai resmi).
+    Severity selalu resmi advisory. `dev` / `build` diberi `scope_note`: `dev` ikut APK debug bila APK itu
+    dibagikan ke tester / klien; `build` mengancam mesin build / CI (bisa menyisipkan kode ke APK atau mencuri
+    kunci rilis). Sampaikan keterangan itu, jangan menyebutnya "tidak berbahaya".
+    `uncertain` dengan alasan "baris dependensi tidak dikenali" = baris di build file yang tidak terbaca; sebutkan
+    agar user mengecek library itu manual.
 
 **Cara membaca `ships_in_apk`** (sudah dihitung script dari path + `assets:` pubspec):
 - `lib/**` dikompilasi ke `libapp.so`; file di `flutter: assets:` (mis. `.env` untuk

@@ -110,8 +110,14 @@ tidak terlihat, dan laporan menyebutnya. Versi dari BOM, variabel yang tak terba
 didaftar sebagai "tak pasti" dan tidak dicek. Versi dibandingkan dengan urutan versi Maven (`-alpha` <
 `-rc` < rilis < `-android`). Library dibedakan menurut pemakaiannya: ikut APK (`implementation`, `api`,
 `runtimeOnly`, termasuk per flavor), hanya tes / build debug (`testImplementation`, `debugImplementation`),
-dan alat build (buildscript, build-logic, `ksp`/`kapt`, `compileOnly`). Celah di library tes dan alat build
-tetap dilaporkan, tapi severity-nya dibatasi Low karena tidak bisa diserang lewat APK.
+dan alat build (buildscript, build-logic, `ksp`/`kapt`, `compileOnly`). Severity selalu resmi
+advisory. Celah di library tes / debug diberi keterangan bahwa library itu ikut APK debug bila APK tersebut
+dibagikan ke tester atau klien; celah di alat build diberi keterangan bahwa yang terancam mesin build / CI
+(bisa menyisipkan kode ke APK atau mencuri kunci rilis).
+
+Gaya lama `buildSrc` (`implementation(Deps.retrofit)` dengan konstanta `const val` di `buildSrc`), dependensi yang
+ditulis di beberapa baris, dan `"group:nama:" + versi` ikut dibaca. Baris dependensi yang bentuknya tidak dikenali
+tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek".
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
 daftar jalur dari APK tidak bisa diandalkan, dan laporan yang beredar tidak boleh jadi
