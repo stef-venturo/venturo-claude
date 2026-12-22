@@ -681,6 +681,28 @@ def _check_ios_dart_template_urls(ipa: Path) -> None:
         assert (report["context"]["level"] == "high") == auth, report["context"]
 
 
+def _check_ios_template_hosts(ipa: Path) -> None:
+    main = _ios_binaries()["clear_main"]
+    for flutter in (False, True):
+        for host, auth in (
+            ("{tenant}.app.id", True),
+            ("{tenant}.mixpanel.com", False),
+            ("{tenant}.{domain}", False),
+        ):
+            url = f"https://{host}/auth/login"
+            binary = main + b"\0" + url.encode()
+            _write_ios_fixture(ipa, plistlib.dumps(IOS_INFO), main_bytes=main if flutter else binary,
+                               dart_bytes=binary if flutter else None, flutter=flutter)
+            code, out, err = _ios_invoke(ipa, "--no-gitleaks")
+            assert code == 0, err
+            report = json.loads(out)
+            assert report["endpoints"]["hosts"] == []
+            assert (report["context"]["level"] == "high") == auth, report["context"]
+            html = cli.rnd.render(report)
+            assert ("pinning &amp; secure storage DIHARAPKAN" in html) == auth
+            assert host not in out + html and "/auth/login" not in out + html
+
+
 def _check_ios_mixed_bundle(ipa: Path) -> None:
     """Kode utama dan Dart dapat hidup bersama. Jangan bocorkan isi URL ke laporan."""
     bins = _ios_binaries()
@@ -733,6 +755,7 @@ def check_ios_cli() -> None:
         _check_ios_sdk_urls(ipa)
         _check_ios_dart_relative_paths(ipa)
         _check_ios_dart_template_urls(ipa)
+        _check_ios_template_hosts(ipa)
         _check_ios_url_schemes(ipa)
         _check_ios_mixed_bundle(ipa)
         _check_ios_component_evidence(ipa)
