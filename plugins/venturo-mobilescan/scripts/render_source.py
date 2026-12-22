@@ -76,13 +76,15 @@ def _library_notices(lib: dict) -> list[str]:
                    'punya <code>gradle.lockfile</code>, dan Gradle tidak dijalankan, jadi library yang dibawa library '
                    'lain (library turunan) tidak terlihat. "0 celah" tidak berarti semua library aman. Untuk cek '
                    'lengkap, aktifkan dependency locking Gradle lalu commit file lockfile-nya.</div>')
-    unc = lib.get("uncertain") or []
+    # baris tak dikenali paling atas: itu yang paling mungkin terlewat tanpa disadari
+    unc = sorted(lib.get("uncertain") or [], key=lambda u: "tidak dikenali" not in (u.get("why") or ""))
     if unc:
         shown = "".join(f'<li><code>{esc(u["package"])}</code>: {esc(u["why"])} (<code>{esc(u["location"])}</code>)</li>'
                         for u in unc[:MAX_UNCERTAIN_SHOWN])
         more = f"<li>dan {len(unc) - MAX_UNCERTAIN_SHOWN} lainnya (lihat laporan JSON)</li>" if len(unc) > MAX_UNCERTAIN_SHOWN else ""
-        out.append(f'<div class="notice"><b>{len(unc)} library tidak dicek karena versinya tak pasti.</b>'
-                   f"Versinya baru ditentukan saat build (BOM, variabel, atau rentang versi):<ul>{shown}{more}</ul></div>")
+        out.append(f'<div class="notice"><b>{len(unc)} library tidak dicek.</b>Versinya baru ditentukan saat build '
+                   f"(BOM, variabel, atau rentang versi), atau baris dependensinya tidak dikenali. Cek manual:"
+                   f"<ul>{shown}{more}</ul></div>")
     return out
 
 

@@ -569,7 +569,7 @@ def print_source_summary(rep: dict) -> None:
     lib = rep["libraries"]
     status(f"  library: {len(lib['findings'])} celah dikenal dari {lib['checked']} paket"
            + (f" ({LIB_COVERAGE[lib['coverage']]})" if lib.get("coverage") else "")
-           + (f", {len(lib['uncertain'])} versi tak pasti tidak dicek" if lib.get("uncertain") else "")
+           + (f", {len(lib['uncertain'])} library tidak dicek (versi tak pasti / baris tak dikenali)" if lib.get("uncertain") else "")
            + (f"  PERINGATAN: {lib['warning']}" if lib.get("warning") else "")
            if lib["ran"] else f"  library TIDAK dicek: {lib['reason']}")
     if history_line(rep.get("previous_scan")):

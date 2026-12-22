@@ -10,6 +10,9 @@ Pemakaian (`scope`):
             plugin). Dinilai seperti "apk" (arah aman).
 - "dev"     hanya tes atau build debug (testImplementation, androidTestImplementation, debugImplementation)
 - "build"   alat build (buildscript classpath, plugin build-logic, ksp/kapt, compileOnly, lintChecks)
+Severity tidak diturunkan menurut pemakaian: pemakaian hanya diberi keterangan siapa yang terancam.
+
+Baris dependensi yang bentuknya tidak dikenali tidak dibuang diam-diam: masuk daftar tak pasti.
 """
 from __future__ import annotations
 
@@ -22,7 +25,18 @@ import maven_version
 
 SCOPE_RANK = {"apk": 3, "unknown": 2, "dev": 1, "build": 0}
 SCOPE_LABEL = {"apk": "ikut APK", "unknown": "pemakaian tak terlihat, dianggap ikut APK",
-               "dev": "hanya tes / build debug", "build": "alat build, tidak ikut APK"}
+               "dev": "tes / debug", "build": "alat build"}
+SCOPE_NOTE = {"dev": "Library tes / debug: tidak ikut APK rilis, tetapi ikut APK debug bila APK itu dibagikan ke "
+                     "tester atau klien.",
+              "build": "Alat build: tidak ikut APK. Yang terancam mesin build / CI, yang bisa dipakai menyisipkan kode "
+                       "ke APK atau mencuri kunci rilis."}
+UNREADABLE = "baris dependensi tidak dikenali, library ini tidak dicek"
+MAX_SNIPPET = 80   # potongan baris dependensi tak dikenali yang tampil di laporan
+BUILDSRC = "buildSrc"
+# bukan dependensi Maven (modul sendiri, file lokal, API Gradle)
+_NOT_MAVEN = ("project(", "projects.", "rootProject.project(", "files(", "fileTree(", "gradleApi(", "localGroovy(",
+              "gradleTestKit(", "gradleKotlinDsl(")
+_ADD_CALL = re.compile(r"""^[ \t]*add[ \t]*\([ \t]*["'](\w+)["'][ \t]*,[ \t]*(.+)$""")   # add("implementation", ...)
 LOCKFILE, BUILDSCRIPT_LOCKFILE = "gradle.lockfile", "buildscript-gradle.lockfile"
 CONVENTION_DIRS = ("build-logic", "buildSrc")   # convention plugin: dependensinya alat build
 PROPERTIES = "gradle.properties"
@@ -31,11 +45,13 @@ MAX_FILE_BYTES = 2 * 1024 * 1024   # build file / lockfile lebih besar = bukan f
 _COORD = r"([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)"
 # `implementation("g:n:v")`, `api 'g:n:v@aar'`, `debugImplementation(platform("g:n:v"))`, `implementation libs.x.y`
 # satu pernyataan (tanpa baris baru / `;` / kurung kurawal di luar string): `"implementation"(...)` Kotlin DSL ikut
-_DEP_STMT = re.compile(r"""^[ \t]*["']?(\w+)["']?[ \t]*\(?[ \t]*(?:(?:enforcedP|p)latform[ \t]*\([ \t]*)?(.+)$""")
+_DEP_STMT = re.compile(r"""^[ \t]*(?:["'](?P<quoted>\w+)["'](?=\()|(?P<bare>\w+))[ \t]*\(?[ \t]*"""
+                       r"""(?:(?:enforcedP|p)latform[ \t]*\([ \t]*)?(?P<rest>.*)$""")
 _STRING = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
 # pemisah pernyataan di luar string; string utuh dipertahankan (isi `${x}` tidak terpotong)
 _STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
 _COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?\*/""", re.S)
+_BLOCK_SPLIT = re.compile(rf"({_STRING})|([{{}};])")
 _STRING_COORD = re.compile(rf"""["']{_COORD}(?::([^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
                         r"""(?:\s*,\s*version\s*[:=]\s*["']([^"']+)["'])?""")
@@ -43,7 +59,11 @@ _ACCESSOR = re.compile(r"^libs\.((?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(
 # flavor `testing` / `debugger` bukan source set tes / debug: setelah awalan harus huruf besar atau habis
 _DEV_PREFIX = re.compile(r"^(?:test|androidTest|testFixtures|debug)(?![a-z])")
 _FIND_LIBRARY = re.compile(r"""find(Library|Bundle)\s*\(\s*["']([\w.\-]+)["']\s*\)""")
-_VAR = re.compile(r"^\$\{?(?:project\.|rootProject\.)?(?:ext\.)?([A-Za-z_]\w*)\}?$")
+_VAR = re.compile(r"^\$\{?([A-Za-z_][\w.]*)\}?$")
+_NAME_REF = re.compile(r"^([A-Za-z_][\w.]*)[\s)]*$")   # `Deps.retrofit`, `retrofitDep` (konstanta / val)
+_KOTLIN_MODULE = re.compile(r"""^kotlin\s*\(\s*["']([\w\-]+)["']""")   # kotlin("stdlib") -> kotlin-stdlib
+_CONCAT = re.compile(r"^\s*\+\s*(?:([A-Za-z_][\w.]*)(?![\w.(]))?")   # `+ nama` saja; `+ f()` = ekspresi
+MAX_JOIN = 10   # satu dependensi tak wajar ditulis lebih dari ini
 
 
 @dataclass(frozen=True)
@@ -110,14 +130,25 @@ def _build_file_values(text: str) -> dict[str, str]:
     return {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
 
 
+def _lookup(name: str, props: dict[str, str]) -> str | None:
+    """Nama lengkap dulu (`Versions.retrofit`), lalu tanpa awalan `project.` / `rootProject.` / `ext.`."""
+    while name:
+        if name in props:
+            return props[name]
+        head, dot, rest = name.partition(".")
+        name = rest if dot and head in ("project", "rootProject", "ext") else ""
+    return None
+
+
 def resolve(value: str | None, props: dict[str, str]) -> str | None:
-    """`$x`, `${x}`, `x`, `project.x`, `rootProject.ext.x`, `property("x")` -> nilai dari `properties`; None = tak terbaca."""
+    """`$x`, `${x}`, `x`, `${Versions.x}`, `rootProject.ext.x`, `property("x")` -> nilai dari `properties`;
+    None = tak terbaca."""
     if not value:
         return None
     v = value.strip()
     m = (_VAR.match(v) or re.match(r"""^(?:project\.)?(?:find)?[Pp]roperty\s*\(\s*["'](\w+)["']\s*\)""", v)
-         or re.match(r"^(?:project\.|rootProject\.)?(?:ext\.)?([A-Za-z_]\w*)$", v))
-    return props.get(m.group(1)) if m else None
+         or re.match(r"^([A-Za-z_][\w.]*)$", v))
+    return _lookup(m.group(1), props) if m else None
 
 
 FROM_BOM = "versi dari BOM / platform"
@@ -167,12 +198,27 @@ def catalog(root: Path) -> tuple[dict[str, tuple[str, str | None, str | None]], 
 
 
 def _literals(rest: str, props: dict[str, str]) -> list[tuple[str, str | None, str | None]]:
-    """Notasi string (Groovy boleh beberapa: `'a:b:1', 'c:d:2'`) atau map. [] = bukan dependensi Maven
-    (project(), files(), libs.x)."""
+    """Notasi string (Groovy boleh beberapa: `'a:b:1', 'c:d:2'`; `"g:n:" + versi`), map, konstanta / val berisi
+    koordinat (`Deps.retrofit`), atau `kotlin("x")`. [] = tidak dikenali."""
     if rest[:1] in "\"'":
-        return [_coord_version(*m.groups(), props) for m in _STRING_COORD.finditer(rest)]
-    m = _MAP_COORD.search(rest)
-    return [_coord_version(*m.groups(), props)] if m else []
+        return [_string_coord(m, rest, props) for m in _STRING_COORD.finditer(rest)]
+    if (m := _MAP_COORD.search(rest)):
+        return [_coord_version(*m.groups(), props)]
+    if (k := _KOTLIN_MODULE.match(rest)):
+        return [(f"org.jetbrains.kotlin:kotlin-{k.group(1)}", None, "versi mengikuti plugin Kotlin")]
+    ref = _NAME_REF.match(rest)
+    value = _lookup(ref.group(1), props) if ref else None
+    return _literals(f'"{value}"', props) if value and _STRING_COORD.fullmatch(f'"{value}"') else []
+
+
+def _string_coord(m: re.Match, rest: str, props: dict[str, str]) -> tuple[str, str | None, str | None]:
+    g, n, v = m.groups()
+    concat = _CONCAT.match(rest[m.end():])
+    if v or not concat:
+        return _coord_version(g, n, v, props)
+    if concat.group(1):   # "g:n:" + versiVar
+        return _coord_version(g, n, "${" + concat.group(1) + "}", props)
+    return f"{g}:{n}", None, "versi dari ekspresi"
 
 
 def _coord_version(g: str, n: str, v: str | None, props: dict[str, str]) -> tuple[str, str | None, str | None]:
@@ -185,24 +231,128 @@ def _coord_version(g: str, n: str, v: str | None, props: dict[str, str]) -> tupl
     return f"{g}:{n}", v, None
 
 
+def _paren_balance(line: str) -> int:
+    bare = re.sub(_STRING, '""', line)
+    return bare.count("(") - bare.count(")")
+
+
+def join_open_parens(text: str) -> str:
+    """Dependensi yang ditulis di beberapa baris (`implementation(\n  "g:n:v"\n)`) disambung jadi satu baris.
+    Hanya baris yang diawali nama konfigurasi dependensi, paling banyak `MAX_JOIN` baris: string dengan kutip
+    bersarang (`"${getenv("X")}"`) di tempat lain tidak boleh membuat seluruh file tersambung."""
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        line, i = lines[i], i + 1
+        head = _DEP_STMT.match(line)
+        balance = _paren_balance(line) if head and config_scope(head.group("quoted") or head.group("bare")) else 0
+        joined = 0
+        while balance > 0 and i < len(lines) and joined < MAX_JOIN:
+            line, balance, i, joined = f"{line} {lines[i].strip()}", balance + _paren_balance(lines[i]), i + 1, joined + 1
+        out.append(line)
+    return "\n".join(out)
+
+
+def _unreadable(config: str, rest: str, scope: str, rel: str) -> Dep:
+    """Baris tak dikenali untuk laporan. Isi string disamarkan: baris build file bisa memuat secret / URL berkredensial,
+    dan laporan dibagikan ke tim. Bentuk pemanggilannya cukup untuk menemukan barisnya."""
+    masked = re.sub(_STRING, '"…"', rest)
+    snippet = "".join(c for c in f"{config}: {masked}" if c.isprintable())[:MAX_SNIPPET]
+    return Dep(snippet, None, scope, rel, UNREADABLE)
+
+
+def _dependency_stmt(stmt: str, in_buildscript: bool) -> tuple[str, str, str] | None:
+    """(konfigurasi, scope, sisa) bila pernyataan ini baris dependensi. Blok (`ksp {`) dan properti
+    (`renderscriptTargetApi = 26`, `testImplementation.exclude`) bukan baris dependensi."""
+    add = _ADD_CALL.match(stmt)
+    m = None if add else _DEP_STMT.match(stmt)
+    if not (add or m):
+        return None
+    config, rest = (add.group(1), add.group(2).strip()) if add else (m.group("quoted") or m.group("bare"),
+                                                                    m.group("rest").strip())
+    scope = config_scope(config)
+    if scope is None or (config == "classpath" and not in_buildscript) or not rest or rest[0] in ".=":
+        return None
+    return config, scope, rest
+
+
 def _module_deps(text: str, rel: str, props: dict, libs: dict, bundles: dict) -> tuple[list[Dep], dict[str, str]]:
-    """(dependensi literal, alias catalog -> scope) dari satu build file."""
+    """(dependensi literal + baris tak dikenali, alias catalog -> scope) dari satu build file."""
     deps, used = [], {}
-    text = strip_comments(text)
+    text = join_open_parens(strip_comments(text))
     in_buildscript = re.search(r"\bbuildscript\s*\{", text) is not None
     for stmt in _STATEMENT.findall(text):
-        m = _DEP_STMT.match(stmt)
-        scope = config_scope(m.group(1)) if m else None
-        if scope is None or (m.group(1) == "classpath" and not in_buildscript):
+        parsed = _dependency_stmt(stmt, in_buildscript)
+        if parsed is None:
             continue
-        rest = m.group(2).strip()
+        config, scope, rest = parsed
         if (acc := _ACCESSOR.match(rest)):
             name = acc.group(1)
             for a in (bundles.get(name[len("bundles."):], []) if name.startswith("bundles.") else [name]):
                 used[a] = max(scope, used.get(a, scope), key=SCOPE_RANK.__getitem__)
             continue
-        deps += [Dep(coord, version, scope, rel, why) for coord, version, why in _literals(rest, props)]
+        if rest.startswith(_NOT_MAVEN):   # modul / file lokal; string Maven sesudahnya tetap dibaca
+            deps += [Dep(c, v, scope, rel, w) for c, v, w in
+                     (_string_coord(x, rest, props) for x in _STRING_COORD.finditer(rest))]
+            continue
+        found = _literals(rest, props)
+        deps += ([Dep(coord, version, scope, rel, why) for coord, version, why in found] if found
+                 else [_unreadable(config, rest, scope, rel)])
     return deps, used
+
+
+def _one_statement_per_line(text: str) -> str:
+    """`{`, `}`, `;` di luar string jadi batas baris: `object V { const val a = "1" }` terbaca seperti multi-baris."""
+    return _BLOCK_SPLIT.sub(lambda m: m.group(1) or {"{": "{\n", "}": "\n}", ";": "\n"}[m.group(2)], text)
+
+
+def _object_vals(text: str) -> list[tuple[str, str]]:
+    """`val x = "..."` di file Kotlin buildSrc -> ("Objek.Dalam.x", nilai) menurut `object` yang membungkusnya.
+    Hanya anggota langsung objek (atau tingkat atas): `val` lokal di dalam `fun` bukan konstanta."""
+    pairs, stack, depth = [], [], 0
+    for line in _one_statement_per_line(text).splitlines():
+        bare = re.sub(_STRING, '""', line)
+        val = re.match(r"""\s*(?:(?:private|internal|public)\s+)?(?:const\s+)?val\s+(\w+)\s*(?::\s*String\s*)?="""
+                       r"""\s*"([^"\n]*)"\s*$""", line)
+        if val and depth == (stack[-1][1] + 1 if stack else 0):
+            pairs.append((".".join([s for s, _ in stack] + [val.group(1)]), val.group(2)))
+        obj = re.search(r"\bobject\s+(\w+)", bare)
+        opens = bare.count("{")
+        if obj and opens:
+            stack.append((obj.group(1), depth))
+        depth += opens - bare.count("}")
+        while stack and depth <= stack[-1][1]:
+            stack.pop()
+    return pairs
+
+
+def _expand(key: str, value: str, consts: dict[str, str]) -> str:
+    """`${Versions.x}` / `$x` di dalam konstanta, dicari seperti aturan Kotlin: dari objek terdalam yang
+    membungkusnya, naik ke induk, terakhir tingkat atas (bukan nama global dulu)."""
+    scopes = key.split(".")[:-1]
+
+    def one(m: re.Match) -> str:
+        ref = m.group(1) or m.group(2)
+        for i in range(len(scopes), -1, -1):
+            hit = consts.get(".".join([*scopes[:i], ref]))
+            if hit is not None:
+                return hit
+        return m.group(0)
+    return re.sub(r"\$\{([\w.]+)\}|\$(\w+)", one, value)
+
+
+def buildsrc_constants(root: Path) -> dict[str, str]:
+    """Konstanta string di buildSrc (gaya lama `implementation(Deps.retrofit)`). Nama ganda bernilai beda dibuang."""
+    base = root / BUILDSRC
+    if not base.is_dir():
+        return {}
+    values: dict[str, set] = {}
+    for p in sorted(base.rglob("*.kt")):
+        if "build" in p.relative_to(base).parts[:-1]:
+            continue
+        for k, v in _object_vals(strip_comments(_read(p))):
+            values.setdefault(k, set()).add(v)
+    consts = {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
+    return {k: _expand(k, v, consts) for k, v in consts.items()}
 
 
 def _convention_used(root: Path) -> dict[str, str]:
@@ -268,11 +418,13 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
     libs, bundles = catalog(root)
     deps: list[Dep] = []
     used = _convention_used(root)
+    consts = buildsrc_constants(root)
     for d in dirs:
         bf = gradle_project._build_file(d)
         if not bf:
             continue
-        found, aliases = _module_deps(_read(bf), bf.relative_to(root).as_posix(), properties(root, d), libs, bundles)
+        props = {**consts, **properties(root, d)}
+        found, aliases = _module_deps(_read(bf), bf.relative_to(root).as_posix(), props, libs, bundles)
         deps += found
         for a, s in aliases.items():
             used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
@@ -421,9 +573,124 @@ def _check_notations() -> None:
         assert time.monotonic() - start < 1, "regex tidak boleh kuadratik pada input tak tepercaya"
 
 
+BUILDSRC_FIXTURE = """object Versions {
+    const val retrofit = "2.9.0"
+    const val okhttp = "4.9.0"
+}
+object Deps {
+    const val retrofit = "com.squareup.retrofit2:retrofit:${Versions.retrofit}"
+    object Square {
+        val okhttp = "com.squareup.okhttp3:okhttp:${Versions.okhttp}"
+    }
+    const val leak = "com.squareup.leakcanary:leakcanary-android:$leakVersion"
+    private const val leakVersion = "2.12"
+    const val ganda = "a:b:1"
+}
+object Lain { const val ganda = "a:b:2" }
+"""
+
+LEGACY_APP = """dependencies {
+    implementation(Deps.retrofit)
+    implementation Deps.Square.okhttp
+    debugImplementation(Deps.leak)
+    implementation(
+        "com.google.code.gson:gson:2.8.5"
+    )
+    implementation("io.reactivex.rxjava2:rxjava:" + rxVersion)
+    implementation("io.reactivex.rxjava2:rxandroid:" + versions.rx.get())
+    implementation(kotlin("stdlib"))
+    implementation(Deps.tidakAda)
+    implementation(compose.runtime)
+    implementation(project(":core"))
+    implementation(files("libs/x.aar"))
+}
+"""
+
+
+SCOPING_FIXTURE = """object V { const val x = "2" }
+object A {
+    object V { const val x = "1" }
+    const val d = "g:inner:${V.x}"
+    const val v = "1"
+    const val e = "g:rel:$v"
+    fun f() { val v = "9" }
+}
+const val v = "9"
+"""
+
+
+def _check_buildsrc_scoping() -> None:
+    """Rujukan dicari dari objek terdalam dulu; `val` lokal di fungsi dan objek satu baris (review FEI-151)."""
+    consts = {k: _expand(k, v, dict(_object_vals(SCOPING_FIXTURE))) for k, v in _object_vals(SCOPING_FIXTURE)}
+    assert consts["A.d"] == "g:inner:1" and consts["A.e"] == "g:rel:1" and consts["V.x"] == "2", consts
+    assert "A.f.v" not in consts and "A.v" in consts, "val lokal di fun bukan konstanta objek"
+    deps, _ = _module_deps('implementation(files("a.aar"), "g:n:1")\nadd("implementation", "g:m:2")\n'
+                           'implementation(gradleKotlinDsl())\nimplementation(getKey("AKIA_RAHASIA"))\n',
+                           "b", {}, {}, {})
+    got = [(d.coord, d.version, d.why) for d in deps]
+    assert got[:2] == [("g:n", "1", None), ("g:m", "2", None)], got
+    unread = got[-1]
+    assert unread[2] == UNREADABLE and "RAHASIA" not in unread[0], "isi string disamarkan"
+
+
+def _check_legacy() -> None:
+    """Gaya lama buildSrc, dependensi beberapa baris, `"g:n:" + versi`, dan baris tak dikenali (FEI-151)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        r = Path(t)
+        (r / "settings.gradle").write_text("include ':app'\n")
+        (r / "buildSrc/src/main/kotlin").mkdir(parents=True)
+        (r / "buildSrc/src/main/kotlin/Deps.kt").write_text(BUILDSRC_FIXTURE)
+        (r / "app").mkdir()
+        (r / "app/build.gradle").write_text("apply plugin: 'com.android.application'\next.rxVersion = '2.2.0'\n"
+                                            + LEGACY_APP)
+        res = collect(gradle_project.detect(r))
+        got = {(d.coord.split(":")[1], d.version, d.scope) for d in res["deps"]}
+        want = {("retrofit", "2.9.0", "apk"), ("okhttp", "4.9.0", "apk"), ("leakcanary-android", "2.12", "dev"),
+                ("gson", "2.8.5", "apk"), ("rxjava", "2.2.0", "apk")}
+        assert got == want, got ^ want
+        unc = {d.coord: d.why for d in res["uncertain"]}
+        assert unc.get("io.reactivex.rxjava2:rxandroid") == "versi dari ekspresi", unc
+        assert unc.get("org.jetbrains.kotlin:kotlin-stdlib") == "versi mengikuti plugin Kotlin", unc
+        unread = sorted(c for c, why in unc.items() if why == UNREADABLE)
+        assert unread == ["implementation: Deps.tidakAda)", "implementation: compose.runtime)"], unread
+        assert not any("project(" in c or "files(" in c for c in unc), "modul sendiri / file lokal bukan library"
+        assert "a:b" not in str(unc), "konstanta bernama sama di dua objek tetap dibedakan per objek"
+
+
+NOT_DEPENDENCY = """android {
+    defaultConfig {
+        renderscriptTargetApi = 26
+        buildConfigField(
+            "String", "URL",
+            "\\"${System.getenv("BASE_URL") ?: ""}\\""
+        )
+    }
+    lint { disable 'RestrictedApi', 'ExportedReceiver' }
+}
+ksp {
+    arg("room.schemaLocation", "x")
+}
+configurations { testImplementation.exclude group: "org.conscrypt", module: "conscrypt-android" }
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.ui)
+}
+"""
+
+
+def _check_not_dependency() -> None:
+    """Blok / properti bernama mirip konfigurasi bukan baris dependensi; kutip bersarang tak menyambung file."""
+    deps, used = _module_deps(NOT_DEPENDENCY, "app/build.gradle.kts", {}, {}, {})
+    assert deps == [] and used == {"androidx.core.ktx": "apk", "androidx.ui": "apk"}, (deps, used)
+
+
 def _selfcheck() -> None:
     _check_scopes()
+    _check_not_dependency()
     _check_notations()
+    _check_legacy()
+    _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")
 
