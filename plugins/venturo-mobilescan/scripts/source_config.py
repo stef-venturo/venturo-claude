@@ -271,7 +271,10 @@ def _version_name(app: Path, mod: str) -> str | None:
     return safe_version(m.group(1)) if m else None
 
 
-_APP_ID_EXPR = re.compile(r"""\bapplicationId\b\s*=?\s*(["'][^"'\n]*["']|[A-Za-z_][\w.]*(?:\(\s*["']\w+["']\s*\))?)""")
+# nilai harus berdiri sendiri sampai akhir pernyataan: `appId + ".debug"` = ekspresi, tak terbaca (bukan `appId`)
+_APP_ID_EXPR = re.compile(r"""(?<![.\w$])applicationId\b[ \t]*=?[ \t]*(["'][^"'\n]*["']|[A-Za-z_][\w.]*"""
+                          r"""(?:\(\s*["']\w+["']\s*\))?(?:[ \t]+as[ \t]+String)?)(?=[ \t]*(?:[\n;}]|$))""")
+_APP_ID_WRITTEN = re.compile(r"""(?<![.\w$])applicationId\b[ \t]*(?:=|["'\w(])""")   # diisi, bentuk apa pun
 APP_ID_RX = re.compile(r"[A-Za-z][\w.]{0,127}")
 
 
@@ -284,7 +287,8 @@ def _application_ids(app: Path, mod: str) -> list[str]:
     root = app / "android" if mod == FLUTTER_MODULE else app
     props: dict | None = None
     out = []
-    for raw in _APP_ID_EXPR.findall(_gradle_text(app, mod)):
+    for raw in _APP_ID_EXPR.findall(gradle_libs.strip_comments(_gradle_text(app, mod))):
+        raw = re.sub(r"[ \t]+as[ \t]+String$", "", raw)
         value = raw[1:-1] if raw[0] in "\"'" else raw
         if raw[0] not in "\"'" or "$" in value:
             props = gradle_libs.properties(root, module_dir) if props is None else props
@@ -297,8 +301,9 @@ def _application_ids(app: Path, mod: str) -> list[str]:
 def _application_id(app: Path, mod: str = FLUTTER_MODULE) -> str | None:
     """applicationId pertama (defaultConfig) untuk mencocokkan repo dengan APK. Tak ditulis sama sekali =
     `namespace` (perilaku AGP). Tak terbaca = None."""
-    text = _gradle_text(app, mod)
-    if (ids := _application_ids(app, mod)) or _APP_ID_EXPR.search(text):
+    import gradle_libs
+    text = gradle_libs.strip_comments(_gradle_text(app, mod))
+    if (ids := _application_ids(app, mod)) or _APP_ID_WRITTEN.search(text):
         return next(iter(ids), None)   # ditulis tapi tak terbaca: jangan tebak dari namespace
     m = re.search(r"""\bnamespace\s*=?\s*["']([^"'\n]+)["']""", text)
     return m.group(1) if m and APP_ID_RX.fullmatch(m.group(1)) else None
@@ -421,8 +426,9 @@ def _check_application_id_forms() -> None:
              ('android { defaultConfig { applicationId "${appId}" } }', "appId=com.contoh.prop\n"),
              ('android { defaultConfig { applicationId = project.property("appId") as String } }', "appId=com.contoh.prop\n"),
              ('ext { appId = "com.contoh.ext" }\nandroid { defaultConfig { applicationId rootProject.ext.appId } }', None),
-             ('android { namespace "com.contoh.ns"\n defaultConfig { applicationIdSuffix ".debug" } }', None))
-    want = ["com.contoh.var", "com.contoh.prop", "com.contoh.prop", "com.contoh.prop", "com.contoh.ext", "com.contoh.ns"]
+             ('android { namespace "com.contoh.ns"\n defaultConfig { applicationIdSuffix ".debug" } }', None),
+             ('// applicationId diisi CI\nandroid { namespace "com.contoh.ns" }', None))
+    want = ["com.contoh.var", "com.contoh.prop", "com.contoh.prop", "com.contoh.prop", "com.contoh.ext", "com.contoh.ns", "com.contoh.ns"]
     for (gradle, props), expect in zip(cases, want):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -435,7 +441,11 @@ def _check_application_id_forms() -> None:
         (Path(d) / "mobile").mkdir()
         for gradle in ('android { namespace "com.ns"\n defaultConfig { applicationId System.getenv("ID") } }',
                        'android { defaultConfig { applicationId "${base}.app" } }',
-                       'val id = "bukan paket; rm -rf"\nandroid { defaultConfig { applicationId = id } }'):
+                       'val id = "bukan paket; rm -rf"\nandroid { defaultConfig { applicationId = id } }',
+                       'android { namespace "com.ns"\n defaultConfig { applicationId appId + ".debug" } }',
+                       'android { defaultConfig { applicationId "com.x" + sfx } }',
+                       'val appId = "com.a"\nandroid { productFlavors { create("b") { val appId = "com.b" } }\n'
+                       '  defaultConfig { applicationId = appId } }'):
             (Path(d) / "mobile/build.gradle").write_text(gradle)
             assert _application_id(Path(d), "mobile") is None, gradle
 

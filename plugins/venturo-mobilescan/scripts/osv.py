@@ -90,10 +90,9 @@ def _ver(v: str) -> tuple:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pre_key)
 
 
-def _in_range(version: str, events: list[dict], key=None) -> bool:
+def _in_range(version: str, events: list[dict], key=_ver) -> bool:
     """Event OSV berurutan: introduced membuka rentang, fixed (eksklusif) / last_affected (inklusif) menutup.
     `key` = fungsi urut versi ekosistem (default semver Pub)."""
-    key = key or _ver
     v, affected = key(version), False
     for ev in events:
         if "introduced" in ev:
@@ -105,7 +104,7 @@ def _in_range(version: str, events: list[dict], key=None) -> bool:
     return affected
 
 
-def _affects(entry: dict, version: str, key=None) -> bool:
+def _affects(entry: dict, version: str, key=_ver) -> bool:
     if version in (entry.get("versions") or []):
         return True
     return any(_in_range(version, r.get("events", []), key) for r in entry.get("ranges", [])
@@ -150,7 +149,7 @@ def _load(db: Path, now: float | None) -> tuple[list[dict], int] | dict:
     return advisories, age
 
 
-def _match(advisories: list[dict], ecosystem: str, pkgs: dict[str, str], key=None) -> tuple[list[dict], set]:
+def _match(advisories: list[dict], ecosystem: str, pkgs: dict[str, str], key=_ver) -> tuple[list[dict], set]:
     """(temuan, paket yang versinya tak bisa dibandingkan) untuk {nama paket: versi}."""
     findings, skipped = [], set()
     for adv in advisories:
@@ -216,13 +215,16 @@ def scan_gradle(project, db: Path = MAVEN_DB_PATH, now: float | None = None) -> 
     if isinstance(loaded, dict):
         return {**base, **loaded}
     advisories, age = loaded
+    coords = {d.coord for d in libs["deps"]}
+    relevant = [a for a in advisories   # saring sekali; dipindai ulang per versi unik di bawah
+                if any((e.get("package") or {}).get("name") in coords for e in a.get("affected") or [])]
     findings = []
     by_version: dict[str, list] = {}
     for d in libs["deps"]:
         by_version.setdefault(d.version, []).append(d)
     skipped: set = set()
     for version, deps in by_version.items():   # satu library bisa muncul dengan beberapa versi
-        hits, sk = _match(advisories, "Maven", {d.coord: version for d in deps}, maven_version.Key)
+        hits, sk = _match(relevant, "Maven", {d.coord: version for d in deps}, maven_version.Key)
         skipped |= sk
         where = {d.coord: d for d in deps}
         for f in hits:
@@ -305,7 +307,8 @@ def _check_gradle() -> None:
         got = [(f["id"], f["severity"], f["scope"], f["location"]) for f in rep["findings"]]
         assert got == [("GHSA-junit", "low", "dev", "app/build.gradle"),
                        ("GHSA-jsoup", "critical", "apk", "app/build.gradle")], got
-        assert rep["checked"] == 3 and rep["findings"][0]["official_severity"] == "critical", rep
+        assert rep["checked"] == len(("jsoup", "junit", "okhttp")), rep
+        assert rep["findings"][0]["official_severity"] == "critical", rep
 
 
 if __name__ == "__main__":

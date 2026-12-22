@@ -16,33 +16,36 @@ def _section(title: str, cards: list[dict], empty: str) -> str:
     return f'<section><h2>{esc(title)}</h2>\n{body}</section>'
 
 
-def _notices(rep: dict, resolved: list[dict] | None = None) -> str:
-    out = []
-    gl, lib, cfg = rep.get("gitleaks") or {}, rep.get("libraries") or {}, rep.get("config") or {}
+def _gitleaks_notices(gl: dict) -> list[str]:
+    """Batas scan secret: tidak jalan, riwayat tak terbaca penuh, submodule, clone dangkal, file ignore repo."""
     if not gl.get("ran"):
-        out.append(f'<div class="notice strong"><b>Scan secret TIDAK dijalankan.</b>{esc(gl.get("reason"))}. '
-                   'Daftar secret kosong karena scanner tak jalan, BUKAN berarti tak ada secret.</div>')
-    if gl.get("ran") and gl.get("history_blind"):
+        return [f'<div class="notice strong"><b>Scan secret TIDAK dijalankan.</b>{esc(gl.get("reason"))}. '
+                'Daftar secret kosong karena scanner tak jalan, BUKAN berarti tak ada secret.</div>']
+    out = []
+    if gl.get("history_blind"):
         out.append('<div class="notice strong"><b>Riwayat git TIDAK dipindai penuh.</b>Aturan atribut git ini membuat '
                    'isi file tak terbaca di riwayat, jadi secret di file itu (di commit lama) tak terdeteksi:<ul>'
                    + "".join(f"<li><code>{esc(b)}</code></li>" for b in gl["history_blind"]) + "</ul></div>")
-    if gl.get("ran") and gl.get("not_scanned"):
+    if gl.get("not_scanned"):
         out.append('<div class="notice"><b>Tidak terbaca oleh scan secret.</b>"0 secret" hanya berlaku untuk '
                    'file yang bisa dibaca gitleaks. Yang tidak terbaca: ' + "; ".join(esc(x) for x in gl["not_scanned"]) + ".</div>")
-    if gl.get("ran") and gl.get("submodules_skipped"):
+    if gl.get("submodules_skipped"):
         out.append('<div class="notice strong"><b>Submodule TIDAK dipindai.</b>Isi folder ini repo lain dan tidak '
                    'ikut dicek secret-nya: ' + ", ".join(f"<code>{esc(x)}</code>" for x in gl["submodules_skipped"]) + "</div>")
-    if gl.get("ran") and gl.get("history_shallow"):
+    if gl.get("history_shallow"):
         out.append('<div class="notice strong"><b>Riwayat git terpotong (clone dangkal).</b>Commit lama tidak ada di '
                    'repo ini, jadi secret di riwayat lama tidak dicek. Scan dari clone penuh untuk hasil lengkap.</div>')
-    if gl.get("ran") and gl.get("repo_ignore_file"):
+    if gl.get("repo_ignore_file"):
         out.append(f'<div class="notice"><b>Repo punya {esc(gl["repo_ignore_file"])}.</b>Secret yang tercantum di '
                    'file itu tidak dilaporkan dari riwayat git (file sekarang tetap dipindai tanpa file itu).</div>')
-    if not lib.get("ran"):
-        out.append(f'<div class="notice"><b>Library tidak dicek.</b>{esc(lib.get("reason"))}</div>')
-    elif lib.get("warning"):
-        out.append(f'<div class="notice"><b>Database celah library sudah lama.</b>{esc(lib["warning"])}</div>')
-    out += _gradle_lib_notices(lib)
+    return out
+
+
+def _notices(rep: dict, resolved: list[dict] | None = None) -> str:
+    out = []
+    gl, lib, cfg = rep.get("gitleaks") or {}, rep.get("libraries") or {}, rep.get("config") or {}
+    out += _gitleaks_notices(gl)
+    out += _library_notices(lib)
     if not cfg.get("found"):
         out.append(f'<div class="notice"><b>Konfigurasi Android tidak dicek.</b>{esc(cfg.get("reason"))}</div>')
     if resolved:
@@ -60,9 +63,14 @@ def _notices(rep: dict, resolved: list[dict] | None = None) -> str:
 MAX_UNCERTAIN_SHOWN = 15   # sisanya diringkas jadi jumlah; daftar lengkap ada di JSON
 
 
-def _gradle_lib_notices(lib: dict) -> list[str]:
-    """Batas cek library Gradle: hanya library langsung (tanpa lockfile) dan versi yang tak bisa dipastikan."""
+def _library_notices(lib: dict) -> list[str]:
+    """Library tidak dicek / DB lama, lalu batas cek library Gradle: hanya library langsung (tanpa lockfile)
+    dan versi yang tak bisa dipastikan."""
     out = []
+    if not lib.get("ran"):
+        out.append(f'<div class="notice"><b>Library tidak dicek.</b>{esc(lib.get("reason"))}</div>')
+    elif lib.get("warning"):
+        out.append(f'<div class="notice"><b>Database celah library sudah lama.</b>{esc(lib["warning"])}</div>')
     if lib.get("ran") and lib.get("coverage") == "direct":
         out.append('<div class="notice strong"><b>Hanya library yang ditulis langsung yang dicek.</b>Repo ini tidak '
                    'punya <code>gradle.lockfile</code>, dan Gradle tidak dijalankan, jadi library yang dibawa library '

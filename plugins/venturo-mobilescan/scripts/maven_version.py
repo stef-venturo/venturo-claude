@@ -49,9 +49,13 @@ def _is_null(x) -> bool:
 
 
 def _normalize(items: list) -> list:
-    """Buang item "nol" (0, rilis, list kosong) di ujung, berhenti di sub-list."""
-    while items and not isinstance(items[-1], list) and _is_null(items[-1]):
-        items.pop()
+    """Buang item "nol" (0, rilis, list kosong) dari ujung; sub-list berisi dilompati, berhenti di item lain
+    (ListItem.normalize Maven: `1.0.0-alpha1` = `1-alpha1`)."""
+    for i in range(len(items) - 1, -1, -1):
+        if _is_null(items[i]):
+            del items[i]
+        elif not isinstance(items[i], list):
+            break
     return items
 
 
@@ -85,33 +89,42 @@ def parse(version: str) -> list:
     return root
 
 
-def _cmp(a, b) -> int:
-    """Bandingkan dua item (int / _Str / list / None untuk "habis")."""
-    if a is None:
-        return -_cmp(b, None) if b is not None else 0
-    if isinstance(a, int):
-        if b is None:
-            return (a > 0) - (a < 0)
-        if isinstance(b, int):
-            return (a > b) - (a < b)
-        return 1   # angka lebih baru dari qualifier maupun sub-list
-    if isinstance(a, _Str):
-        if b is None or isinstance(b, _Str):
-            ra, rb = _qualifier_rank(a), _qualifier_rank(b if b is not None else "")
-            return (ra > rb) - (ra < rb)
-        return -1   # qualifier lebih lama dari angka dan sub-list
-    # a = list
+def _sign(x: int) -> int:
+    return (x > 0) - (x < 0)
+
+
+def _cmp_int(a: int, b) -> int:
+    if b is None or isinstance(b, int):
+        return _sign(a - (b or 0))
+    return 1   # angka lebih baru dari qualifier maupun sub-list
+
+
+def _cmp_str(a: str, b) -> int:
+    if b is None or isinstance(b, _Str):
+        ra, rb = _qualifier_rank(a), _qualifier_rank(b if b is not None else "")
+        return (ra > rb) - (ra < rb)
+    return -1   # qualifier lebih lama dari angka dan sub-list
+
+
+def _cmp_list(a: list, b) -> int:
     if b is None:
         return _cmp(a[0], None) if a else 0
-    if isinstance(b, int):
-        return -1
-    if isinstance(b, _Str):
-        return 1
+    if not isinstance(b, list):
+        return -1 if isinstance(b, int) else 1   # sub-list < angka, > qualifier
     for i in range(max(len(a), len(b))):
         r = _cmp(a[i] if i < len(a) else None, b[i] if i < len(b) else None)
         if r:
             return r
     return 0
+
+
+def _cmp(a, b) -> int:
+    """Bandingkan dua item (int / _Str / list / None untuk "habis")."""
+    if a is None:
+        return -_cmp(b, None) if b is not None else 0
+    if isinstance(a, int):
+        return _cmp_int(a, b)
+    return _cmp_str(a, b) if isinstance(a, _Str) else _cmp_list(a, b)
 
 
 def compare(a: str, b: str) -> int:
@@ -138,7 +151,8 @@ def _selfcheck() -> None:
              "1.0.0-SNAPSHOT", "1.0.0", "1.0.0-sp1", "1.0.0-android", "1.0.1", "1.9", "1.10"]
     for lo, hi in zip(order, order[1:]):
         assert compare(lo, hi) < 0 < compare(hi, lo), (lo, hi)
-    for a, b in (("1.0", "1"), ("1.0.0", "1-ga"), ("1.0-final", "1"), ("1.0b2", "1.0-beta-2"),
+    for a, b in (("1.0", "1"), ("1.0.0", "1-ga"), ("1.0.0-alpha1", "1.0-alpha1"), ("1.0-1", "1-1"),
+                 ("1.0.0-rc1", "1-rc1"), ("1.0-final", "1"), ("1.0b2", "1.0-beta-2"),
                  ("1.0RC1", "1.0-rc-1"), ("1.0-cr1", "1.0-rc1"), ("1.0.0.Final", "1.0.0")):
         assert compare(a, b) == 0, (a, b, parse(a), parse(b))
     # contoh nyata OSV Maven

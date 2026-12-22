@@ -89,6 +89,16 @@ def _check_native_source_modules() -> None:
     gradle_project._selfcheck_scan(cli.GITLEAKS if cli.GITLEAKS.is_file() else None)
 
 
+def _check_library_modules() -> None:
+    """Celah library: OSV Pub (pubspec.lock) dan Maven (library Gradle, FEI-151)."""
+    import gradle_libs
+    import maven_version
+    import osv
+    maven_version._selfcheck()
+    gradle_libs._selfcheck()
+    osv._selfcheck()
+
+
 def run_selfcheck(ap: argparse.ArgumentParser) -> int:
     """--selfcheck: tes aturan, renderer, dan modul lain tanpa APK, lalu tampilkan doctor."""
     if not cli.check_python()[0]:   # tes aturan butuh lib wajib (cvss); tanpa itu tampilkan `cara:` saja
@@ -110,12 +120,7 @@ def run_selfcheck(ap: argparse.ArgumentParser) -> int:
     import source_config
     source_config._selfcheck()
     _check_native_source_modules()
-    import gradle_libs
-    import maven_version
-    import osv
-    maven_version._selfcheck()
-    gradle_libs._selfcheck()
-    osv._selfcheck()
+    _check_library_modules()
     import render_source
     render_source._selfcheck()
     render_source._selfcheck_outside_app()

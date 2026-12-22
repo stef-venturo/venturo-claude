@@ -102,7 +102,7 @@ def library_items(lib: dict) -> list[dict]:
         "id": unique_id(stable_id("L", "MSTG-CODE-5", f["package"], f["id"]), taken), "severity": f["severity"], "confidence": "confirmed", "category": "MSTG-CODE-5",
         "source": "osv", "kind": "library", "package": f["package"], "version": f["version"], "fixed": f["fixed"],
         "title": f"{f['package']} {f['version']}: {f['summary'] or f['id']}"
-                 + (f" ({f['scope_label']})" if f.get("scope") not in (None, "apk") else ""),
+                 + (f" ({f['scope_label']})" if f.get("scope") in ("dev", "build") else ""),
         "location": f.get("location") or lib.get("location") or "pubspec.lock", "evidence": f"{f['id']} ({f['url']})",
         "remediation": ("Naikkan ke versi " + " / ".join(f["fixed"])) if f["fixed"] else "Belum ada versi perbaikan; cari pengganti paket.",
         **({"cvss": {"score": f["cvss"]["score"], "vector": f["cvss"]["vector"],

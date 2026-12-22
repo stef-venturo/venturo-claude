@@ -30,11 +30,18 @@ MAX_FILE_BYTES = 2 * 1024 * 1024   # build file / lockfile lebih besar = bukan f
 
 _COORD = r"([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)"
 # `implementation("g:n:v")`, `api 'g:n:v@aar'`, `debugImplementation(platform("g:n:v"))`, `implementation libs.x.y`
-_DEP_LINE = re.compile(r"^\s*(\w+)\s*\(?\s*(?:(?:enforcedP|p)latform\s*\(\s*)?(.+)$", re.M)
-_STRING_COORD = re.compile(rf"""^["']{_COORD}(?::([^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
+# satu pernyataan (tanpa baris baru / `;` / kurung kurawal di luar string): `"implementation"(...)` Kotlin DSL ikut
+_DEP_STMT = re.compile(r"""^[ \t]*["']?(\w+)["']?[ \t]*\(?[ \t]*(?:(?:enforcedP|p)latform[ \t]*\([ \t]*)?(.+)$""")
+_STRING = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+# pemisah pernyataan di luar string; string utuh dipertahankan (isi `${x}` tidak terpotong)
+_STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
+_COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?\*/""", re.S)
+_STRING_COORD = re.compile(rf"""["']{_COORD}(?::([^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
                         r"""(?:\s*,\s*version\s*[:=]\s*["']([^"']+)["'])?""")
-_ACCESSOR = re.compile(r"^libs\.((?:bundles\.)?[\w.]+?)(?:\.get\(\))?\s*\)*\s*(?:\{|$|//)")
+_ACCESSOR = re.compile(r"^libs\.((?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s)]*$")
+# flavor `testing` / `debugger` bukan source set tes / debug: setelah awalan harus huruf besar atau habis
+_DEV_PREFIX = re.compile(r"^(?:test|androidTest|testFixtures|debug)(?![a-z])")
 _FIND_LIBRARY = re.compile(r"""find(Library|Bundle)\s*\(\s*["']([\w.\-]+)["']\s*\)""")
 _VAR = re.compile(r"^\$\{?(?:project\.|rootProject\.)?(?:ext\.)?([A-Za-z_]\w*)\}?$")
 
@@ -55,17 +62,24 @@ def _read(p: Path) -> str:
         return ""
 
 
+def strip_comments(text: str) -> str:
+    """Buang komentar `//` dan `/* */` di luar string (`"https://..."`, `"**/*.jar"` tetap utuh)."""
+    return _COMMENT_OUTSIDE_STRING.sub(lambda m: m.group(1) or "", text)
+
+
+def _is_dev_config(c: str) -> bool:
+    return "Test" in c or bool(_DEV_PREFIX.match(c))
+
+
 def config_scope(config: str) -> str | None:
     """Pemakaian dari nama konfigurasi Gradle. None = bukan konfigurasi dependensi (namespace, id, ...)."""
     low = config.lower()
-    if low.startswith(("ksp", "kapt")) or low.endswith(("annotationprocessor", "compileonly", "lintchecks",
-                                                         "lintpublish", "classpath")) or low == "detektplugins":
+    if low.startswith(("ksp", "kapt")) or low.endswith(("annotationprocessor", "compileonly", "compileonlyapi",
+                                                         "lintchecks", "lintpublish", "classpath")) or low == "detektplugins":
         return "build"
     if not low.endswith(("implementation", "api", "runtimeonly", "corelibrarydesugaring")):
         return None
-    if low.startswith(("test", "androidtest")) or "Test" in config or low.startswith("debug"):
-        return "dev"
-    return "apk"
+    return "dev" if _is_dev_config(config) else "apk"
 
 
 def properties(root: Path, module_dir: Path | None = None) -> dict[str, str]:
@@ -78,13 +92,22 @@ def properties(root: Path, module_dir: Path | None = None) -> dict[str, str]:
             if sep and not k.lstrip().startswith(("#", "!")):
                 out[k.strip()] = v.strip()
         bf = gradle_project._build_file(d)
-        text = gradle_project._COMMENT.sub("", _read(bf)) if bf else ""
-        for m in re.finditer(r"""(?:\b(?:val|var|def|String)\s+|\bext\.|\bextra\[\s*["']|\bset\(\s*["'])"""
-                             r"""([A-Za-z_]\w*)["']?\s*\]?\s*[=,]\s*["']([^"'$\n]+)["']""", text):
-            out[m.group(1)] = m.group(2)
-        for block in re.findall(r"\bext\s*\{([^{}]*)\}", text):
-            out.update(re.findall(r"""^\s*([A-Za-z_]\w*)\s*=\s*["']([^"'$\n]+)["']""", block, re.M))
+        out.update(_build_file_values(strip_comments(_read(bf)) if bf else ""))
     return out
+
+
+def _build_file_values(text: str) -> dict[str, str]:
+    """Nilai literal di satu build file. Nama yang diberi dua nilai berbeda (mis. `val id` di dua flavor)
+    dibuang: lebih baik tak terbaca daripada mengambil nilai dari tempat yang salah."""
+    pairs = [m.groups() for m in re.finditer(
+        r"""(?:\b(?:val|var|def|String)\s+|\bext\.|\bextra\[\s*["']|\bset\(\s*["'])"""
+        r"""([A-Za-z_]\w*)["']?\s*\]?\s*[=,]\s*["']([^"'$\n]+)["']""", text)]
+    for block in re.findall(r"\bext\s*\{([^{}]*)\}", text):
+        pairs += re.findall(r"""^\s*([A-Za-z_]\w*)\s*=\s*["']([^"'$\n]+)["']""", block, re.M)
+    values: dict[str, set] = {}
+    for k, v in pairs:
+        values.setdefault(k, set()).add(v)
+    return {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
 
 
 def resolve(value: str | None, props: dict[str, str]) -> str | None:
@@ -97,53 +120,65 @@ def resolve(value: str | None, props: dict[str, str]) -> str | None:
     return props.get(m.group(1)) if m else None
 
 
+FROM_BOM = "versi dari BOM / platform"
+GAV_PARTS = 3   # group:name:versi
+
+
+def _norm_alias(alias: str) -> str:
+    return re.sub(r"[-_]", ".", alias)
+
+
+def _rich_version(v):
+    """`{ strictly / require / prefer = "..." }` -> nilainya; bentuk lain dikembalikan apa adanya."""
+    return (v.get("strictly") or v.get("require") or v.get("prefer")) if isinstance(v, dict) else v
+
+
 def _catalog_version(spec, versions: dict) -> tuple[str | None, str | None]:
     """(versi, alasan tak pasti) untuk satu entri [libraries]."""
     if isinstance(spec, str):
         parts = spec.split(":")
-        return (parts[2], None) if len(parts) > 2 and parts[2] else (None, "versi dari BOM / platform")
-    v = spec.get("version") if isinstance(spec, dict) else None
-    if isinstance(v, dict):
-        v = versions.get(str(v.get("ref"))) if "ref" in v else (v.get("strictly") or v.get("require") or v.get("prefer"))
-        if isinstance(v, dict):
-            v = v.get("strictly") or v.get("require") or v.get("prefer")
-    if v is None:
-        return None, "versi dari BOM / platform"
-    return str(v), None
+        return (parts[2], None) if len(parts) >= GAV_PARTS and parts[2] else (None, FROM_BOM)
+    v = spec.get("version")
+    if isinstance(v, dict) and "ref" in v:
+        v = versions.get(str(v["ref"]))
+    v = _rich_version(v)
+    return (None, FROM_BOM) if v is None or isinstance(v, dict) else (str(v), None)
+
+
+def _catalog_coord(spec) -> str | None:
+    if isinstance(spec, str):
+        coord = ":".join(spec.split(":")[:2])
+    elif isinstance(spec, dict):
+        coord = spec.get("module") or (f"{spec.get('group')}:{spec.get('name')}" if spec.get("group") else None)
+    else:
+        return None
+    return coord if isinstance(coord, str) and re.fullmatch(_COORD, coord) else None
 
 
 def catalog(root: Path) -> tuple[dict[str, tuple[str, str | None, str | None]], dict[str, list[str]]]:
     """(alias -> (group:name, versi, alasan tak pasti), bundle -> [alias]); alias dinormalisasi seperti accessor."""
-    norm = lambda a: re.sub(r"[-_]", ".", a)   # noqa: E731
-    versions = {k: v for k, v in gradle_project._catalog_table(root, "versions").items()}
-    libs = {}
-    for alias, spec in gradle_project._catalog_table(root, "libraries").items():
-        if isinstance(spec, str):
-            coord = ":".join(spec.split(":")[:2])
-        elif isinstance(spec, dict):
-            coord = spec.get("module") or (f"{spec.get('group')}:{spec.get('name')}" if spec.get("group") else None)
-        else:
-            continue
-        if not isinstance(coord, str) or not re.fullmatch(_COORD, coord):
-            continue
-        version, why = _catalog_version(spec, versions)
-        libs[norm(alias)] = (coord, version, why)
-    bundles = {norm(b): [norm(a) for a in v if isinstance(a, str)]
+    versions = gradle_project._catalog_table(root, "versions")
+    libs = {_norm_alias(alias): (coord, *_catalog_version(spec, versions))
+            for alias, spec in gradle_project._catalog_table(root, "libraries").items()
+            if (coord := _catalog_coord(spec))}
+    bundles = {_norm_alias(b): [_norm_alias(a) for a in v if isinstance(a, str)]
                for b, v in gradle_project._catalog_table(root, "bundles").items() if isinstance(v, list)}
     return libs, bundles
 
 
-def _literal(rest: str, props: dict[str, str]) -> tuple[str, str | None, str | None] | None:
-    """(group:name, versi, alasan) dari notasi string / map; None = bukan dependensi Maven (project(), files())."""
-    m = _STRING_COORD.match(rest)
-    if m:
-        g, n, v = m.group(1), m.group(2), m.group(3)
-    elif (mm := _MAP_COORD.search(rest)):
-        g, n, v = mm.groups()
-    else:
-        return None
+def _literals(rest: str, props: dict[str, str]) -> list[tuple[str, str | None, str | None]]:
+    """Notasi string (Groovy boleh beberapa: `'a:b:1', 'c:d:2'`) atau map. [] = bukan dependensi Maven
+    (project(), files(), libs.x)."""
+    if rest[:1] in "\"'":
+        return [_coord_version(*m.groups(), props) for m in _STRING_COORD.finditer(rest)]
+    m = _MAP_COORD.search(rest)
+    return [_coord_version(*m.groups(), props)] if m else []
+
+
+def _coord_version(g: str, n: str, v: str | None, props: dict[str, str]) -> tuple[str, str | None, str | None]:
+    """(group:name, versi, alasan tak pasti); `$var` dicari di `properties`."""
     if not v:
-        return f"{g}:{n}", None, "versi dari BOM / platform"
+        return f"{g}:{n}", None, FROM_BOM
     if "$" in v:
         r = resolve(v, props)
         return (f"{g}:{n}", r, None) if r else (f"{g}:{n}", None, f"versi dari variabel ({v})")
@@ -153,21 +188,20 @@ def _literal(rest: str, props: dict[str, str]) -> tuple[str, str | None, str | N
 def _module_deps(text: str, rel: str, props: dict, libs: dict, bundles: dict) -> tuple[list[Dep], dict[str, str]]:
     """(dependensi literal, alias catalog -> scope) dari satu build file."""
     deps, used = [], {}
-    in_buildscript = "buildscript" in text
-    for m in _DEP_LINE.finditer(gradle_project._COMMENT.sub("", text)):
-        config, rest = m.group(1), m.group(2).strip()
-        scope = config_scope(config)
-        if scope is None:
+    text = strip_comments(text)
+    in_buildscript = re.search(r"\bbuildscript\s*\{", text) is not None
+    for stmt in _STATEMENT.findall(text):
+        m = _DEP_STMT.match(stmt)
+        scope = config_scope(m.group(1)) if m else None
+        if scope is None or (m.group(1) == "classpath" and not in_buildscript):
             continue
-        if config == "classpath" and not in_buildscript:
-            continue
+        rest = m.group(2).strip()
         if (acc := _ACCESSOR.match(rest)):
             name = acc.group(1)
             for a in (bundles.get(name[len("bundles."):], []) if name.startswith("bundles.") else [name]):
                 used[a] = max(scope, used.get(a, scope), key=SCOPE_RANK.__getitem__)
             continue
-        if (lit := _literal(rest, props)):
-            deps.append(Dep(lit[0], lit[1], scope, rel, lit[2]))
+        deps += [Dep(coord, version, scope, rel, why) for coord, version, why in _literals(rest, props)]
     return deps, used
 
 
@@ -186,18 +220,18 @@ def _convention_used(root: Path) -> dict[str, str]:
             if p.name in gradle_project.BUILD_FILES:
                 for a in re.findall(r"\blibs\.([\w.]+?)(?:\.get\(\))?\s*\)", text):
                     used.setdefault(a, "build")
-            for kind, a in _FIND_LIBRARY.findall(text):
-                used[re.sub(r"[-_]", ".", a)] = "apk"
+            for _kind, a in _FIND_LIBRARY.findall(text):
+                used[_norm_alias(a)] = "apk"
     return used
 
 
 def _lock_scope(configs: str) -> str:
+    """Pemakaian dari daftar konfigurasi lockfile: runtime classpath varian non-debug, non-tes = ikut APK."""
     names = [c.strip() for c in configs.split(",") if c.strip()]
     runtime = [c for c in names if c.endswith("RuntimeClasspath") or c == "runtimeClasspath"]
-    if any(not c.lower().startswith("debug") and "Test" not in c and not c.startswith(("test", "androidTest"))
-           for c in runtime):
+    if any(not _is_dev_config(c) for c in runtime):
         return "apk"
-    return "dev" if runtime or any("Test" in c or c.startswith("test") for c in names) else "build"
+    return "dev" if runtime or any(_is_dev_config(c) for c in names) else "build"
 
 
 def lockfile_deps(path: Path, rel: str, scope_override: str | None = None) -> list[Dep]:
@@ -206,7 +240,7 @@ def lockfile_deps(path: Path, rel: str, scope_override: str | None = None) -> li
     for line in _read(path).splitlines():
         left, sep, configs = line.strip().partition("=")
         parts = left.split(":")
-        if not sep or len(parts) != 3 or left.startswith("#"):
+        if not sep or len(parts) != GAV_PARTS or left.startswith("#"):
             continue
         out.append(Dep(f"{parts[0]}:{parts[1]}", parts[2], scope_override or _lock_scope(configs), rel))
     return out
@@ -225,37 +259,54 @@ def _merge(deps: list[Dep]) -> list[Dep]:
     return sorted(out.values(), key=lambda d: (d.coord, d.version or ""))
 
 
-def collect(project: gradle_project.Project) -> dict:
-    """Library repo Gradle. `coverage` = "lockfile" (termasuk library turunan) atau "direct" (hanya library langsung)."""
-    root = project.root
+def _module_dir(root: Path, module: str) -> Path:
+    return root if module == gradle_project.ROOT_MODULE else root / module
+
+
+def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
+    """Dependensi yang ditulis di build file (literal) + version catalog (pemakaian dari build file / build-logic)."""
     libs, bundles = catalog(root)
     deps: list[Dep] = []
     used = _convention_used(root)
-    mod_dirs = [root / m if m != gradle_project.ROOT_MODULE else root for m in project.modules]
-    for d in dict.fromkeys([root, *mod_dirs]):
+    for d in dirs:
         bf = gradle_project._build_file(d)
         if not bf:
             continue
-        rel = bf.relative_to(root).as_posix()
-        found, aliases = _module_deps(_read(bf), rel, properties(root, d), libs, bundles)
+        found, aliases = _module_deps(_read(bf), bf.relative_to(root).as_posix(), properties(root, d), libs, bundles)
         deps += found
         for a, s in aliases.items():
             used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
-    for alias, (coord, version, why) in libs.items():
-        deps.append(Dep(coord, version, used.get(alias, "unknown"), gradle_project.CATALOG, why))
-    locks = [d / LOCKFILE for d in dict.fromkeys([root, *mod_dirs]) if (d / LOCKFILE).is_file()]
-    for p in locks:
-        deps += lockfile_deps(p, p.relative_to(root).as_posix())
+    return deps + [Dep(coord, version, used.get(alias, "unknown"), gradle_project.CATALOG, why)
+                   for alias, (coord, version, why) in libs.items()]
+
+
+def _locked_deps(root: Path, dirs: list[Path]) -> tuple[list[Dep], list[Path]]:
+    locks = [d / LOCKFILE for d in dirs if (d / LOCKFILE).is_file()]
+    deps = [x for p in locks for x in lockfile_deps(p, p.relative_to(root).as_posix())]
     if (root / BUILDSCRIPT_LOCKFILE).is_file():
         deps += lockfile_deps(root / BUILDSCRIPT_LOCKFILE, BUILDSCRIPT_LOCKFILE, "build")
-    need = ([project.app_module] if project.app_module else list(project.modules))
-    complete = all(((root / m) if m != gradle_project.ROOT_MODULE else root) / LOCKFILE in locks for m in need)
-    merged = _merge(deps)
-    return {"coverage": "lockfile" if complete and locks else "direct",
-            "lockfiles": [p.relative_to(root).as_posix() for p in locks],
-            "deps": [d for d in merged if d.version and maven_version.is_exact(d.version)],
-            "uncertain": [d if d.why else replace(d, why=f"versi bukan angka pasti ({d.version})")
-                          for d in merged if not (d.version and maven_version.is_exact(d.version))]}
+    return deps, locks
+
+
+def collect(project: gradle_project.Project) -> dict:
+    """Library repo Gradle. `coverage` = "lockfile" (termasuk library turunan) atau "direct" (hanya library langsung):
+    lengkap bila modul app (repo library: semua modul) punya gradle.lockfile."""
+    root = project.root
+    dirs = list(dict.fromkeys([root, *(_module_dir(root, m) for m in project.modules)]))
+    locked, locks = _locked_deps(root, dirs)
+    need = [project.app_module] if project.app_module else list(project.modules)
+    complete = bool(locks) and all(_module_dir(root, m) / LOCKFILE in locks for m in need)
+    exact, uncertain = _split_exact(_merge(_declared_deps(root, dirs) + locked))
+    return {"coverage": "lockfile" if complete else "direct",
+            "lockfiles": [p.relative_to(root).as_posix() for p in locks], "deps": exact, "uncertain": uncertain}
+
+
+def _split_exact(deps: list[Dep]) -> tuple[list[Dep], list[Dep]]:
+    """(versi pasti, tak pasti). Versi berbentuk rentang / dinamis (`1.+`) diberi alasan."""
+    exact = [d for d in deps if maven_version.is_exact(d.version)]
+    rest = [d if d.why else replace(d, why=f"versi bukan angka pasti ({d.version})")
+            for d in deps if not maven_version.is_exact(d.version)]
+    return exact, rest
 
 
 def _check_scopes() -> None:
@@ -263,7 +314,8 @@ def _check_scopes() -> None:
              "releaseApi": "apk", "coreLibraryDesugaring": "apk", "testImplementation": "dev",
              "androidTestImplementation": "dev", "testDemoImplementation": "dev", "debugImplementation": "dev",
              "kspTest": "build", "ksp": "build", "kapt": "build", "annotationProcessor": "build",
-             "compileOnly": "build", "lintChecks": "build", "classpath": "build",
+             "compileOnly": "build", "lintChecks": "build", "classpath": "build", "compileOnlyApi": "build",
+             "testingImplementation": "apk", "debuggerImplementation": "apk", "testingReleaseApi": "apk",
              "namespace": None, "id": None, "alias": None, "buildConfigField": None}
     for config, scope in table.items():
         assert config_scope(config) == scope, (config, config_scope(config), scope)
@@ -343,8 +395,32 @@ def _check_collect() -> None:
         assert {("okio", "apk"), ("hamcrest-core", "dev")} <= {(d.coord.split(":")[1], d.scope) for d in res["deps"]}
 
 
+def _check_notations() -> None:
+    """Bentuk penulisan lain + input tak tepercaya (review FEI-151)."""
+    import time
+    text = ('dependencies { implementation("a:one:1") }\n'
+            'implementation("a:two:2"); implementation("a:three:3")\n'
+            "implementation 'a:four:4', 'a:five:5'\n"
+            '"implementation"("a:six:6")\n'
+            'implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("**/*.jar"))))\n'
+            'implementation("a:seven:7")\n/* komentar */\n'
+            'implementation("a:eight:${v}") { exclude(group = "x") }\n'
+            'implementation(libs.nine.asProvider())\n')
+    deps, used = _module_deps(text, "app/build.gradle.kts", {"v": "8"}, {}, {})
+    assert [(d.coord.split(":")[1], d.version) for d in deps] == [
+        ("one", "1"), ("two", "2"), ("three", "3"), ("four", "4"), ("five", "5"), ("six", "6"), ("seven", "7"),
+        ("eight", "8")], deps
+    assert used == {"nine": "apk"}, used
+    assert _build_file_values('val a = "1"\nflavor { val a = "2" }\nval b = "3"') == {"b": "3"}, "nilai ganda dibuang"
+    for hostile in ("\n" * 40_000 + "x", "implementation(libs.a" + " " * 20_000 + "x"):
+        start = time.monotonic()
+        _module_deps(hostile, "b", {}, {}, {})
+        assert time.monotonic() - start < 1, "regex tidak boleh kuadratik pada input tak tepercaya"
+
+
 def _selfcheck() -> None:
     _check_scopes()
+    _check_notations()
     _check_collect()
     print("gradle_libs selfcheck OK")
 
