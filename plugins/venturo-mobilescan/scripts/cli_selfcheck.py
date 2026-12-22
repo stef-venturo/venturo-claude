@@ -110,7 +110,11 @@ def run_selfcheck(ap: argparse.ArgumentParser) -> int:
     import source_config
     source_config._selfcheck()
     _check_native_source_modules()
+    import gradle_libs
+    import maven_version
     import osv
+    maven_version._selfcheck()
+    gradle_libs._selfcheck()
     osv._selfcheck()
     import render_source
     render_source._selfcheck()

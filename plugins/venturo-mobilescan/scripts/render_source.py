@@ -42,6 +42,7 @@ def _notices(rep: dict, resolved: list[dict] | None = None) -> str:
         out.append(f'<div class="notice"><b>Library tidak dicek.</b>{esc(lib.get("reason"))}</div>')
     elif lib.get("warning"):
         out.append(f'<div class="notice"><b>Database celah library sudah lama.</b>{esc(lib["warning"])}</div>')
+    out += _gradle_lib_notices(lib)
     if not cfg.get("found"):
         out.append(f'<div class="notice"><b>Konfigurasi Android tidak dicek.</b>{esc(cfg.get("reason"))}</div>')
     if resolved:
@@ -54,6 +55,27 @@ def _notices(rep: dict, resolved: list[dict] | None = None) -> str:
                    + "".join(f'<li><code>{esc(u["what"])}</code> = <code>{esc(u["value"])}</code>: {esc(u["why"])}</li>'
                              for u in cfg["uncertain"]) + "</ul></div>")
     return "\n".join(out)
+
+
+MAX_UNCERTAIN_SHOWN = 15   # sisanya diringkas jadi jumlah; daftar lengkap ada di JSON
+
+
+def _gradle_lib_notices(lib: dict) -> list[str]:
+    """Batas cek library Gradle: hanya library langsung (tanpa lockfile) dan versi yang tak bisa dipastikan."""
+    out = []
+    if lib.get("ran") and lib.get("coverage") == "direct":
+        out.append('<div class="notice strong"><b>Hanya library yang ditulis langsung yang dicek.</b>Repo ini tidak '
+                   'punya <code>gradle.lockfile</code>, dan Gradle tidak dijalankan, jadi library yang dibawa library '
+                   'lain (library turunan) tidak terlihat. "0 celah" tidak berarti semua library aman. Untuk cek '
+                   'lengkap, aktifkan dependency locking Gradle lalu commit file lockfile-nya.</div>')
+    unc = lib.get("uncertain") or []
+    if unc:
+        shown = "".join(f'<li><code>{esc(u["package"])}</code>: {esc(u["why"])} (<code>{esc(u["location"])}</code>)</li>'
+                        for u in unc[:MAX_UNCERTAIN_SHOWN])
+        more = f"<li>dan {len(unc) - MAX_UNCERTAIN_SHOWN} lainnya (lihat laporan JSON)</li>" if len(unc) > MAX_UNCERTAIN_SHOWN else ""
+        out.append(f'<div class="notice"><b>{len(unc)} library tidak dicek karena versinya tak pasti.</b>'
+                   f"Versinya baru ditentukan saat build (BOM, variabel, atau rentang versi):<ul>{shown}{more}</ul></div>")
+    return out
 
 
 def _cred_html(rep: dict) -> str:

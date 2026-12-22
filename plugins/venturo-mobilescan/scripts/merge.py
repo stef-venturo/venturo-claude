@@ -87,16 +87,26 @@ def secret_items(rep: dict) -> list[dict]:
     return out
 
 
+def _library_basis(f: dict) -> str:
+    basis = "Skor resmi advisory (" + f["cvss"]["version"].replace("_", " ") + ")."
+    if f.get("official_severity") and f["official_severity"] != f["severity"]:
+        basis += (f" Severity resmi {f['official_severity']}, dibatasi ke {f['severity']} karena library ini "
+                  f"{f['scope_label']}.")
+    return basis
+
+
 def library_items(lib: dict) -> list[dict]:
+    """Temuan OSV -> kartu laporan. Lokasi = file tempat versi ditulis (pubspec.lock / build.gradle / catalog)."""
     taken: set[str] = set()
     return [{
         "id": unique_id(stable_id("L", "MSTG-CODE-5", f["package"], f["id"]), taken), "severity": f["severity"], "confidence": "confirmed", "category": "MSTG-CODE-5",
         "source": "osv", "kind": "library", "package": f["package"], "version": f["version"], "fixed": f["fixed"],
-        "title": f"{f['package']} {f['version']}: {f['summary'] or f['id']}",
-        "location": "pubspec.lock", "evidence": f"{f['id']} ({f['url']})",
+        "title": f"{f['package']} {f['version']}: {f['summary'] or f['id']}"
+                 + (f" ({f['scope_label']})" if f.get("scope") not in (None, "apk") else ""),
+        "location": f.get("location") or lib.get("location") or "pubspec.lock", "evidence": f"{f['id']} ({f['url']})",
         "remediation": ("Naikkan ke versi " + " / ".join(f["fixed"])) if f["fixed"] else "Belum ada versi perbaikan; cari pengganti paket.",
-        **({"cvss": {"score": f["cvss"]["score"], "vector": f["cvss"]["vector"], "band": f["severity"],
-                     "basis": "Skor resmi advisory (" + f["cvss"]["version"].replace("_", " ") + ")."}} if f.get("cvss") else {}),
+        **({"cvss": {"score": f["cvss"]["score"], "vector": f["cvss"]["vector"],
+                     "band": f.get("official_severity", f["severity"]), "basis": _library_basis(f)}} if f.get("cvss") else {}),
     } for f in lib.get("findings") or []]
 
 
@@ -167,7 +177,7 @@ def _collect(apk_rep: dict, src_rep: dict, cfg: dict) -> list:
     apk_items = [x for x in apk_rep.get("findings", []) if not x.get("positive")]
     merged = _match_config(apk_items, cfg.get("findings") or [], cfg.get("application_id"))
     merged += [{**x, "origin": "source", "fix_in": x["location"]} for x in secret_items(src_rep)]
-    merged += [{**x, "origin": "source", "fix_in": "pubspec.lock"} for x in library_items(src_rep.get("libraries") or {})]
+    merged += [{**x, "origin": "source", "fix_in": x["location"]} for x in library_items(src_rep.get("libraries") or {})]
     return merged
 
 
