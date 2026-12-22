@@ -97,10 +97,21 @@ Swift/Objective-C, logika khusus setiap framework, perilaku runtime, atau sisi s
   pihak ketiga dilaporkan terpisah. Skor tinggi pada cakupan terbatas tidak
   memastikan keamanan kode yang dilewati.
 
-Library dengan celah dikenal dicek dari `pubspec.lock` terhadap database OSV (ekosistem Pub)
-yang disimpan lokal. Database diunduh sekali (sekitar 25 KB) hanya dengan
-`scripts/cli.py --update-osv`; scan sendiri tidak menghubungi jaringan. Belum diunduh = "tidak
-dicek", bukan aman; umur lebih dari 30 hari diberi peringatan.
+Library dengan celah dikenal dicek terhadap database OSV yang disimpan lokal: `pubspec.lock` untuk repo
+Flutter (ekosistem Pub), library Gradle untuk repo Android native (ekosistem Maven). Database diunduh
+sekali (Pub sekitar 25 KB, Maven sekitar 10 MB) hanya dengan `scripts/cli.py --update-osv`; scan sendiri
+tidak menghubungi jaringan. Belum diunduh = "tidak dicek", bukan aman; umur lebih dari 30 hari diberi
+peringatan.
+
+Library Gradle dibaca dari version catalog (`gradle/libs.versions.toml`), blok dependensi
+`build.gradle(.kts)` semua modul Android, dan `gradle.lockfile` bila ada. Gradle tidak dijalankan, jadi
+tanpa lockfile hanya library yang ditulis langsung yang dicek; library turunan (yang dibawa library lain)
+tidak terlihat, dan laporan menyebutnya. Versi dari BOM, variabel yang tak terbaca, atau rentang (`1.+`)
+didaftar sebagai "tak pasti" dan tidak dicek. Versi dibandingkan dengan urutan versi Maven (`-alpha` <
+`-rc` < rilis < `-android`). Library dibedakan menurut pemakaiannya: ikut APK (`implementation`, `api`,
+`runtimeOnly`, termasuk per flavor), hanya tes / build debug (`testImplementation`, `debugImplementation`),
+dan alat build (buildscript, build-logic, `ksp`/`kapt`, `compileOnly`). Celah di library tes dan alat build
+tetap dilaporkan, tapi severity-nya dibatasi Low karena tidak bisa diserang lewat APK.
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
 daftar jalur dari APK tidak bisa diandalkan, dan laporan yang beredar tidak boleh jadi
@@ -158,9 +169,10 @@ dan `secrets.properties` / `local.defaults.properties` plugin Secrets Gradle (`s
 daftar file kredensial). Library di repo yang sama dianggap dipakai app (arah aman). Konfigurasi dibaca dari
 manifest dan gradle modul app: minSdk/targetSdk berupa angka atau `libs.versions.*` dari
 `gradle/libs.versions.toml`; ekspresi lain ditandai tak pasti. Manifest per flavor / build type dicatat
-"cek di APK varian itu". Kode Kotlin/Java dari source tidak dibaca, dan celah library Gradle belum dicek.
-Di laporan gabungan, paket APK dicocokkan dengan `applicationId` plus `applicationIdSuffix`, dan versi dicek
-dari git tag lalu `versionName`.
+"cek di APK varian itu". Kode Kotlin/Java dari source tidak dibaca. Di laporan gabungan, paket APK dicocokkan
+dengan `applicationId` plus `applicationIdSuffix`, dan versi dicek dari git tag lalu `versionName`.
+`applicationId` berupa variabel (`APP_ID`, `"${appId}"`, `project.property("appId")`) dicari nilainya di
+`gradle.properties` dan `val`/`def`/`ext` build file; tidak ditulis sama sekali = `namespace` (perilaku AGP).
 
 App lintas platform dikenali dari nama file di APK: React Native (`assets/index.android.bundle`,
 `libreactnativejni.so`/`libreactnative.so`), Cordova/Ionic/Capacitor (`cordova.js` di `assets/www` atau
@@ -214,7 +226,8 @@ Secret dan file kredensial di luar folder itu tetap dilaporkan, tapi di bagian t
   `rules_dex.py` (aturan kode APK native), `cvss_map.py` (vektor CVSS v4.0 tiap aturan),
   `findings.py` (temuan + skor), `source_config.py` (konfigurasi Android dari source,
   aturan sama dengan scan APK), `osv.py` (library dengan celah dikenal dari
-  pubspec.lock, database OSV offline), `mobilescan.py`
+  pubspec.lock dan library Gradle, database OSV offline), `gradle_libs.py` (daftar library repo Gradle +
+  pemakaiannya), `maven_version.py` (urutan versi Maven), `mobilescan.py`
   (rakit laporan), `render.py` (HTML, dipakai APK & iOS), `render_source.py` (HTML scan source / gabungan, hanya bila diminta), `merge.py`
   (gabung APK + source jadi satu laporan, deterministik), `history.py` (ID temuan tetap,
   riwayat scan lokal, perbandingan, status; hanya stdlib), `source_scan.py` (scan repo),
