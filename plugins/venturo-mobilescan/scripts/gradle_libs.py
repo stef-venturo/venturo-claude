@@ -26,6 +26,7 @@ import tomllib
 import gradle_project
 import gradle_sources
 from gradle_buildsrc import _expand, buildsrc_constants
+from gradle_convention import convention_deps
 import maven_version
 
 SCOPE_RANK = {"apk": 3, "unknown": 2, "dev": 1, "build": 0}
@@ -40,6 +41,8 @@ CATALOG_UNREADABLE = "file TOML rusak, library di dalamnya tidak dicek"
 CATALOG_ENTRY_UNREADABLE = "entri version catalog tidak dikenali, library ini tidak dicek"
 SCRIPT_UNREADABLE = "script yang di-apply tidak terbaca, library di dalamnya tidak dicek"
 FILE_SKIPPED = "file tidak dibaca ({}), library di dalamnya tidak dicek"
+CLASSPATH, PLUGIN_BUILD = "classpath", "plugin-build"   # Dep.tool
+TOOL_KEY = "tool:"   # kunci tambahan di `used`: alias catalog yang dipakai classpath alat build
 MODULE_DIR_UNREADABLE = "folder modul (projectDir di settings) tidak terbaca, library di dalamnya tidak dicek"
 MAX_SNIPPET = 80   # potongan baris dependensi tak dikenali yang tampil di laporan
 # bukan dependensi Maven (modul sendiri, file lokal, API Gradle)
@@ -48,7 +51,6 @@ _NOT_MAVEN = ("project(", "projects.", "rootProject.project(", "files(", "fileTr
 # add("implementation", ...); nama konfigurasi dinamis (`variant.name + "Implementation"`) = tak diketahui
 _ADD_CALL = re.compile(r"""^[ \t]*+add[ \t]*+\([ \t]*+(?:["'](\w+)["']|[^,"'\n]++(?:["']\w*["'])?)[ \t]*+,[ \t]*+(.+)$""")
 LOCKFILE, BUILDSCRIPT_LOCKFILE = "gradle.lockfile", "buildscript-gradle.lockfile"
-CONVENTION_DIRS = ("build-logic", "buildSrc")   # convention plugin: dependensinya alat build
 PROPERTIES = "gradle.properties"
 MB = 1024 * 1024
 MAX_FILE_BYTES = 2 * MB   # build file / lockfile lebih besar = bukan file build wajar, dilaporkan tidak dibaca
@@ -68,7 +70,6 @@ _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\
 _ACCESSOR = re.compile(r"^(\w+\.(?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s),]*$")   # libs.x, deps.y
 # flavor `testing` / `debugger` bukan source set tes / debug: setelah awalan harus huruf besar atau habis
 _DEV_PREFIX = re.compile(r"^(?:test|androidTest|testFixtures|debug)(?![a-z])")
-_FIND_LIBRARY = re.compile(r"""find(Library|Bundle)\s*\(\s*["']([\w.\-]+)["']\s*\)""")
 _FIND_ACCESSOR = re.compile(r"""^(?P<head>\w+)\.find(?P<kind>Library|Bundle)\(\s*+["'](?P<alias>[\w.\-]+)["']\s*+\)"""
                             r"""(?:\.get\(\))?[\s),]*$""")
 # kode convention plugin: `val bom = libs.findLibrary("x").get()` lalu `implementation(platform(bom))`
@@ -103,6 +104,9 @@ class Dep:
     scope: str
     location: str            # file (relatif root Gradle) tempat versi ditulis
     why: str | None = None   # alasan versi tak pasti
+    # classpath alat build yang terpisah dari app: CLASSPATH (buildscript) / PLUGIN_BUILD (build file buildSrc,
+    # build-logic). compileOnly / kapt / ksp bukan ini: mereka tercatat di gradle.lockfile app.
+    tool: str | None = None
 
 
 def _read(p: Path, root: Path) -> str:
@@ -442,14 +446,15 @@ class BuildFile:
 def _rest_deps(config: str, scope: str, rest: str, bf: BuildFile) -> list[Dep]:
     """Dependensi Maven dari sisa pernyataan. Lokasi = file tempat nama yang dirujuk ditulis (versi di buildSrc /
     gradle.properties diubah di sana); tidak dikenali = satu entri "tidak dicek"."""
+    tool = CLASSPATH if config == "classpath" else None
     if rest.startswith(_NOT_MAVEN):   # modul / file lokal; string Maven sesudahnya tetap dibaca
-        return [Dep(c, v, scope, bf.rel, w) for c, v, w in
+        return [Dep(c, v, scope, bf.rel, w, tool) for c, v, w in
                 (_string_coord(x, rest, bf.props) for x in _STRING_COORD.finditer(rest))]
     found = _literals(rest, bf.props)
     if not found:
         return [_unreadable(config, rest, scope, bf.rel)]
     where = _origin(rest, bf.origins) or bf.rel
-    return [Dep(coord, version, scope, where, why) for coord, version, why in found]
+    return [Dep(coord, version, scope, where, why, tool) for coord, version, why in found]
 
 
 def _find_as_accessor(rest: str, cat: Catalog) -> str:
@@ -535,6 +540,8 @@ def _module_deps(text: str, bf: BuildFile, cat: Catalog) -> tuple[list[Dep], dic
         if (keys := _catalog_keys(rest, cat)) is not None:
             for a in keys:
                 used[a] = max(scope, used.get(a, scope), key=SCOPE_RANK.__getitem__)
+                if config == "classpath":
+                    used[TOOL_KEY + a] = scope
             continue
         deps += _rest_deps(config, scope, rest, bf)
     return deps, used
@@ -547,39 +554,6 @@ def _origin(rest: str, origins: dict[str, str]) -> str | None:
         if (hit := _lookup(name, origins)) is not None:
             return hit
     return None
-
-
-def _convention_files(root: Path) -> list[Path]:
-    """File build-logic / buildSrc: build file-nya sendiri + kode convention plugin (.kt, .gradle.kts)."""
-    out = []
-    for d in CONVENTION_DIRS:
-        base = root / d
-        if base.is_dir():
-            out += [p for p in sorted(base.rglob("*")) if p.suffix in (".kt", ".kts", ".gradle", ".groovy")
-                    and "build" not in p.relative_to(base).parts[:-1]]
-    return out
-
-
-def _convention_deps(root: Path, cat: Catalog, consts: dict) -> tuple[list[Dep], dict[str, str]]:
-    """Dependensi dari build-logic / buildSrc. Build file-nya = classpath plugin (alat build); kode convention plugin
-    (`dependencies { add("implementation", libs.findLibrary("x").get()) }`, literal) = ditambahkan ke modul app,
-    scope menurut konfigurasinya. `findLibrary("x")` di luar blok dependencies tetap dihitung ikut APK."""
-    deps, used = [], {}
-    base = BuildFile("", {k: v for k, (v, _) in consts.items()}, {k: f for k, (_, f) in consts.items()})
-    for p in _convention_files(root):
-        if (skipped := _skipped(p, root)):
-            deps += skipped
-            continue
-        text, rel = _read(p, root), p.relative_to(root).as_posix()
-        found, aliases = _module_deps(text, replace(base, rel=rel), cat)
-        if p.name in gradle_project.BUILD_FILES:
-            found, aliases = [replace(x, scope="build") for x in found], {a: "build" for a in aliases}
-        for _kind, a in _FIND_LIBRARY.findall(text):
-            aliases[_norm_alias(a)] = "apk"
-        deps += found
-        for a, s in aliases.items():
-            used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
-    return deps, used
 
 
 def _lock_scope(configs: str) -> str:
@@ -642,11 +616,23 @@ class Scan:
     global_forced: list
     locked: frozenset        # folder modul yang punya gradle.lockfile terbaca
     lock_coords: frozenset   # group:name yang tercatat di lockfile mana pun
+    lock_versions: frozenset = frozenset()   # (group:name, versi) yang tercatat di lockfile mana pun
+    buildscript_coords: frozenset = frozenset()   # group:name di buildscript-gradle.lockfile root
 
     def keep_when_locked(self, d: Dep) -> bool:
-        """Lockfile menggantikan versi tertulis untuk library yang tercatat di lockfile. Yang tidak tercatat (alat
-        build: buildscript, buildSrc, build-logic) dan entri "tidak dicek" tetap dicantumkan."""
-        return _not_read(d) or d.coord not in self.lock_coords
+        """Lockfile menggantikan versi tertulis untuk library yang tercatat di lockfile (termasuk compileOnly, kapt,
+        ksp). Yang tidak tercatat dan entri "tidak dicek" tetap dicantumkan. Classpath alat build yang terpisah
+        (buildscript, build file buildSrc/build-logic) tidak tercatat di lockfile app: dibuang hanya bila versinya
+        persis sama (okhttp 3.0.0 di buildSrc tetap dicek walau lockfile app berisi okhttp 4.12.0)."""
+        if _not_read(d):
+            return True
+        if d.tool:
+            return (d.coord, d.version) not in self.lock_versions
+        return d.coord not in self.lock_coords
+
+    def drop_by_buildscript_lock(self, d: Dep) -> bool:
+        """buildscript classpath root: versinya dari buildscript-gradle.lockfile bila library-nya tercatat di sana."""
+        return d.tool == CLASSPATH and d.coord in self.buildscript_coords
 
 
 def _module_files(scan: Scan, d: Path) -> tuple[list[Dep], dict[str, str]]:
@@ -671,9 +657,16 @@ def _module_files(scan: Scan, d: Path) -> tuple[list[Dep], dict[str, str]]:
         used.update({a: max(s, used.get(a, s), key=SCOPE_RANK.__getitem__) for a, s in aliases.items()})
     deps += [Dep(f"apply from: {u}"[:MAX_SNIPPET], None, "unknown", bf.relative_to(root).as_posix(),
                  SCRIPT_UNREADABLE) for u in unreadable]
+    return _finish_module(scan, d, deps, forced), used
+
+
+def _finish_module(scan: Scan, d: Path, deps: list[Dep], forced: list[Dep]) -> list[Dep]:
+    """Classpath root ikut buildscript-gradle.lockfile; modul berlockfile ikut lockfile; selain itu force diterapkan."""
+    if d == scan.root:
+        deps = [x for x in deps if not scan.drop_by_buildscript_lock(x)]
     if d in scan.locked:
-        return [x for x in deps if scan.keep_when_locked(x)], used
-    return _apply_forced(deps, forced + scan.global_forced), used
+        return [x for x in deps if scan.keep_when_locked(x)]
+    return _apply_forced(deps, forced + scan.global_forced)
 
 
 def _global_forced(root: Path, root_scripts: list[Path], consts: dict) -> list[Dep]:
@@ -686,28 +679,40 @@ def _global_forced(root: Path, root_scripts: list[Path], consts: dict) -> list[D
     return out
 
 
+def _catalog_tool(alias: str, used: dict[str, str]) -> str | None:
+    """Alias catalog yang dipakai HANYA oleh classpath alat build (buildscript, build file buildSrc/build-logic)."""
+    return PLUGIN_BUILD if TOOL_KEY + alias in used and used.get(alias) == "build" else None
+
+
 def _not_read(d: Dep) -> bool:
     """Entri "tidak dicek" (baris / file / script / modul tak terbaca): tetap dilaporkan walau ada lockfile.
     Bukan termasuk versi dari BOM / variabel, yang versinya memang ada di lockfile."""
     return bool(d.why) and d.why.endswith("tidak dicek")
 
 
+def _new_scan(root: Path, locked: list[Dep], locks: list[Path]) -> Scan:
+    cat, consts = catalog(root), buildsrc_constants(root)
+    root_bf = gradle_project._build_file(root)
+    root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
+    return Scan(root, cat, consts, root_scripts, _global_forced(root, root_scripts, consts),
+                frozenset(p.parent for p in locks), frozenset(d.coord for d in locked),
+                frozenset((d.coord, d.version) for d in locked),
+                frozenset(d.coord for d in locked if d.location == BUILDSCRIPT_LOCKFILE))
+
+
 def _declared_deps(root: Path, dirs: list[Path], locked: list[Dep], locks: list[Path], complete: bool) -> list[Dep]:
     """Dependensi yang ditulis di build file dan script yang di-apply + version catalog (pemakaian dari build file /
     build-logic). Yang tidak terbaca masuk sebagai tak pasti. Cakupan lockfile lengkap: versi dari catalog / BOM /
     convention plugin diganti lockfile, kecuali alat build yang tidak tercatat di lockfile."""
-    cat, consts = catalog(root), buildsrc_constants(root)
-    root_bf = gradle_project._build_file(root)
-    root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
-    scan = Scan(root, cat, consts, root_scripts, _global_forced(root, root_scripts, consts), frozenset(p.parent for p in locks),
-                frozenset(d.coord for d in locked))
-    shared, used = _convention_deps(root, cat, consts)
+    scan = _new_scan(root, locked, locks)
+    cat = scan.cat
+    shared, used = convention_deps(root, cat, scan.consts)
     modules: list[Dep] = []
     for d in dirs:
         found, aliases = _module_files(scan, d)
         modules += found
         used.update({a: max(s, used.get(a, s), key=SCOPE_RANK.__getitem__) for a, s in aliases.items()})
-    shared += _apply_forced([Dep(coord, version, used.get(alias, "unknown"), rel, why)
+    shared += _apply_forced([Dep(coord, version, used.get(alias, "unknown"), rel, why, _catalog_tool(alias, used))
                              for alias, (coord, version, why, rel) in cat.libs.items()], scan.global_forced)
     if complete:   # catalog / convention dipakai bersama: versi yang tercatat di lockfile app menggantikannya
         shared = [x for x in shared if scan.keep_when_locked(x)]

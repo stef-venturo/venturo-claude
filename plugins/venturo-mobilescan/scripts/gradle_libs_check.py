@@ -482,6 +482,54 @@ def _check_pr42_review2() -> None:
     assert any("children.each" in d.coord for d in res["uncertain"]), "projectDir dinamis dilaporkan"
 
 
+def _check_buildtool_versions() -> None:
+    """Alat build dengan versi beda dari lockfile app tetap dicantumkan (lanjutan review PR #42)."""
+    res = _collect_files({
+        "settings.gradle": "include ':app'\n",
+        "buildSrc/build.gradle.kts": 'dependencies { implementation("com.squareup.okhttp3:okhttp:3.0.0") }\n',
+        "app/build.gradle": "buildscript { dependencies { classpath 'com.google.guava:guava:31.0.1-jre' } }\n" + APP
+                            + "dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
+                              " implementation 'com.google.guava:guava:33.4.0-android' }\n",
+        "app/gradle.lockfile": "com.squareup.okhttp3:okhttp:4.12.0=releaseRuntimeClasspath\n"
+                               "com.google.guava:guava:33.4.0-android=releaseRuntimeClasspath\n"})
+    got = {(d.coord.split(":")[1], d.version, d.scope) for d in res["deps"]}
+    assert {("okhttp", "3.0.0", "build"), ("guava", "31.0.1-jre", "build")} <= got, f"alat build versi lain: {got}"
+    assert {("okhttp", "4.12.0", "apk"), ("guava", "33.4.0-android", "apk")} <= got, got
+    res = _collect_files({
+        "settings.gradle": "include ':app'\n",
+        "buildSrc/build.gradle.kts": 'dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }\n',
+        "app/build.gradle": APP + "dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0' }\n",
+        "app/gradle.lockfile": "com.squareup.okhttp3:okhttp:4.12.0=releaseRuntimeClasspath\n"})
+    assert [(d.version, d.scope) for d in res["deps"] if d.coord.endswith("okhttp")] == [("4.12.0", "apk")], \
+        "versi alat build yang persis sama dengan lockfile tidak dicantumkan dua kali"
+    _check_buildtool_review()
+
+
+def _check_buildtool_review() -> None:
+    """Review PR lanjutan: compileOnly / kapt / ksp tetap ikut lockfile app; hanya classpath alat build yang terpisah
+    (buildscript, build file buildSrc/build-logic, alias catalog yang hanya dipakai di sana) dicocokkan nama + versi;
+    buildscript-gradle.lockfile menggantikan classpath root."""
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "app/build.gradle": APP + "dependencies { compileOnly 'org.jsoup:jsoup:1.15.1'\n"
+                                              " kapt 'com.google.dagger:dagger-compiler' }\n",
+                          "app/gradle.lockfile": "org.jsoup:jsoup:1.17.2=releaseCompileClasspath\n"
+                                                 "com.google.dagger:dagger-compiler:2.50=kapt\n"})
+    assert {(d.coord.split(":")[1], d.version) for d in res["deps"]} == {("jsoup", "1.17.2"), ("dagger-compiler", "2.50")}
+    assert not res["uncertain"], "kapt dari BOM yang ada di lockfile tidak muncul 'tidak dicek'"
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "build.gradle": "buildscript { dependencies { classpath 'com.android.tools.build:gradle:8.0.0' } }\n",
+                          "buildscript-gradle.lockfile": "com.android.tools.build:gradle:8.5.0=classpath\n",
+                          "app/build.gradle": APP})
+    assert [(d.version, d.location) for d in res["deps"]] == [("8.5.0", "buildscript-gradle.lockfile")], res["deps"]
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "gradle/libs.versions.toml": '[libraries]\nagp = "com.android.tools.build:gradle:8.0.0"\n',
+                          "build-logic/convention/build.gradle.kts": "dependencies { compileOnly(libs.agp) }\n",
+                          "app/build.gradle": APP,
+                          "app/gradle.lockfile": "com.android.tools.build:gradle:8.5.0=lintClassPath\n"})
+    assert ("8.0.0", "gradle/libs.versions.toml") in {(d.version, d.location) for d in res["deps"]}, \
+        "alias catalog yang hanya dipakai build-logic = classpath alat build, dicocokkan nama + versi"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
@@ -493,6 +541,7 @@ def _selfcheck() -> None:
     _check_audit_round4()
     _check_pr42_review()
     _check_pr42_review2()
+    _check_buildtool_versions()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")
