@@ -502,6 +502,32 @@ def _check_buildtool_versions() -> None:
         "app/gradle.lockfile": "com.squareup.okhttp3:okhttp:4.12.0=releaseRuntimeClasspath\n"})
     assert [(d.version, d.scope) for d in res["deps"] if d.coord.endswith("okhttp")] == [("4.12.0", "apk")], \
         "versi alat build yang persis sama dengan lockfile tidak dicantumkan dua kali"
+    _check_buildtool_review()
+
+
+def _check_buildtool_review() -> None:
+    """Review PR lanjutan: compileOnly / kapt / ksp tetap ikut lockfile app; hanya classpath alat build yang terpisah
+    (buildscript, build file buildSrc/build-logic, alias catalog yang hanya dipakai di sana) dicocokkan nama + versi;
+    buildscript-gradle.lockfile menggantikan classpath root."""
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "app/build.gradle": APP + "dependencies { compileOnly 'org.jsoup:jsoup:1.15.1'\n"
+                                              " kapt 'com.google.dagger:dagger-compiler' }\n",
+                          "app/gradle.lockfile": "org.jsoup:jsoup:1.17.2=releaseCompileClasspath\n"
+                                                 "com.google.dagger:dagger-compiler:2.50=kapt\n"})
+    assert {(d.coord.split(":")[1], d.version) for d in res["deps"]} == {("jsoup", "1.17.2"), ("dagger-compiler", "2.50")}
+    assert not res["uncertain"], "kapt dari BOM yang ada di lockfile tidak muncul 'tidak dicek'"
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "build.gradle": "buildscript { dependencies { classpath 'com.android.tools.build:gradle:8.0.0' } }\n",
+                          "buildscript-gradle.lockfile": "com.android.tools.build:gradle:8.5.0=classpath\n",
+                          "app/build.gradle": APP})
+    assert [(d.version, d.location) for d in res["deps"]] == [("8.5.0", "buildscript-gradle.lockfile")], res["deps"]
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "gradle/libs.versions.toml": '[libraries]\nagp = "com.android.tools.build:gradle:8.0.0"\n',
+                          "build-logic/convention/build.gradle.kts": "dependencies { compileOnly(libs.agp) }\n",
+                          "app/build.gradle": APP,
+                          "app/gradle.lockfile": "com.android.tools.build:gradle:8.5.0=lintClassPath\n"})
+    assert ("8.0.0", "gradle/libs.versions.toml") in {(d.version, d.location) for d in res["deps"]}, \
+        "alias catalog yang hanya dipakai build-logic = classpath alat build, dicocokkan nama + versi"
 
 
 def _selfcheck() -> None:
