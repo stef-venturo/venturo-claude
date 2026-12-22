@@ -28,7 +28,9 @@ MAX_DEPTH = 3   # modul Gradle biasanya 1-2 tingkat (app/, feature/login/); lebi
 TEST_SOURCE_SETS = re.compile(r"^(test|androidTest|testFixtures)([A-Z]\w*)?$")   # flavor `testing` tetap ikut APK
 # plugin Secrets Gradle: isi file ini masuk BuildConfig/manifest, jadi ikut APK
 SECRETS_PLUGIN_FILES = ("secrets.properties", "local.defaults.properties")
-_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+_STRING = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+# komentar di luar string saja: `"https://..."` dan glob `"**/*.jar"` bukan komentar
+_COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?\*/""", re.S)
 # `id("com.android.application") apply false` di build file root hanya mendaftarkan plugin, tidak memasangnya
 _APPLY_FALSE = re.compile(r"""(?:\bid\s*\(?\s*["'][\w.\-]+["']\s*\)?|\balias\s*\(\s*libs\.plugins\.[\w.]+\s*\))"""
                           r"(?:\s*\bversion\b[^\n;}]*?)?\s*\bapply\s*\(?\s*false\s*\)?")   # hanya pernyataan itu
@@ -66,9 +68,14 @@ def catalog_versions(root: Path) -> dict[str, str]:
             if isinstance(v, (str, int)) and not isinstance(v, bool)}
 
 
+def strip_comments(text: str) -> str:
+    """Buang komentar `//` dan `/* */` di luar string."""
+    return _COMMENT_OUTSIDE_STRING.sub(lambda m: m.group(1) or "", text)
+
+
 def module_kind(build_text: str, aliases: dict[str, str]) -> str | None:
     """"app", "library", atau None dari isi build.gradle(.kts) (komentar dibuang dulu)."""
-    text = _APPLY_FALSE.sub("", _COMMENT.sub("", build_text))
+    text = _APPLY_FALSE.sub("", strip_comments(build_text))
     ids = set(re.findall(r"""(?:\bid\s*\(?\s*|\bapply\s*\(?\s*plugin\s*[:=]\s*)["']([\w.\-]+)["']""", text))
     ids |= {aliases.get(a, "") for a in re.findall(r"\balias\s*\(\s*libs\.plugins\.([\w.]+)", text)}
     # convention plugin build-logic (mis. `nowinandroid.android.application`) membungkus plugin AGP yang sama
@@ -216,6 +223,8 @@ def _check_plugin_forms() -> None:
     assert module_kind('plugins { id("com.android.dynamic-feature") }', {}) == "library", "dynamic feature"
     assert module_kind('plugins { id("nowinandroid.android.feature") }', {}) == "library", "convention feature"
     assert module_kind('fooId("com.android.application")', {}) is None, "bukan pemanggilan id()"
+    assert module_kind('implementation(fileTree(mapOf("include" to listOf("**/*.jar"))))\n'
+                       'plugins { id("com.android.application") }\n/* catatan */', {}) == "app", "glob bukan komentar"
     assert not TEST_SOURCE_SETS.match("testing") and not TEST_SOURCE_SETS.match("testnet"), "flavor test*"
     assert TEST_SOURCE_SETS.match("testDebug") and TEST_SOURCE_SETS.match("androidTestStagingDebug")
     with tempfile.TemporaryDirectory() as t:

@@ -47,10 +47,9 @@ _COORD = r"([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)"
 # satu pernyataan (tanpa baris baru / `;` / kurung kurawal di luar string): `"implementation"(...)` Kotlin DSL ikut
 _DEP_STMT = re.compile(r"""^[ \t]*(?:["'](?P<quoted>\w+)["'](?=\()|(?P<bare>\w+))[ \t]*\(?[ \t]*"""
                        r"""(?:(?:enforcedP|p)latform[ \t]*\([ \t]*)?(?P<rest>.*)$""")
-_STRING = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+_STRING = gradle_project._STRING
 # pemisah pernyataan di luar string; string utuh dipertahankan (isi `${x}` tidak terpotong)
 _STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
-_COMMENT_OUTSIDE_STRING = re.compile(rf"""({_STRING})|//[^\n]*|/\*.*?\*/""", re.S)
 _BLOCK_SPLIT = re.compile(rf"({_STRING})|([{{}};])")
 _STRING_COORD = re.compile(rf"""["']{_COORD}(?::([^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
@@ -82,9 +81,7 @@ def _read(p: Path) -> str:
         return ""
 
 
-def strip_comments(text: str) -> str:
-    """Buang komentar `//` dan `/* */` di luar string (`"https://..."`, `"**/*.jar"` tetap utuh)."""
-    return _COMMENT_OUTSIDE_STRING.sub(lambda m: m.group(1) or "", text)
+strip_comments = gradle_project.strip_comments   # komentar di luar string (`"**/*.jar"` tetap utuh)
 
 
 def _is_dev_config(c: str) -> bool:
