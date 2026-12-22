@@ -121,8 +121,9 @@ Groovy satu tingkat (`ext.deps = [okhttp: "..."]`), script yang di-apply (`apply
 catalog lain yang didaftarkan di settings, dan modul JVM yang dipakai app lewat `project(':x')` / `projects.x` ikut
 dibaca. Baris dependensi yang bentuknya tidak dikenali
 tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek", begitu juga version catalog yang rusak dan
-script yang di-apply tetapi tidak bisa dibaca (URL, di luar repo). Versi yang diubah lewat `resolutionStrategy`
-(`eachDependency { useVersion(...) }`) tidak terbaca tanpa menjalankan Gradle. Lokasi temuan menunjuk ke file tempat
+script yang di-apply tetapi tidak bisa dibaca (URL, di luar repo), dan file build / lockfile yang menunjuk ke luar
+repo atau lebih dari 2 MB. Versi `resolutionStrategy { force '...' }` menggantikan versi yang ditulis; versi yang
+diubah lewat `eachDependency { useVersion(...) }` tidak terbaca tanpa menjalankan Gradle. Lokasi temuan menunjuk ke file tempat
 versi ditulis (`buildSrc`, `gradle.properties`, version catalog, atau build file).
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:

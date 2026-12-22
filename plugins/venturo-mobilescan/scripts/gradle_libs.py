@@ -44,7 +44,8 @@ BUILDSRC = "buildSrc"
 # bukan dependensi Maven (modul sendiri, file lokal, API Gradle)
 _NOT_MAVEN = ("project(", "projects.", "rootProject.project(", "files(", "fileTree(", "gradleApi(", "localGroovy(",
               "gradleTestKit(", "gradleKotlinDsl(")
-_ADD_CALL = re.compile(r"""^[ \t]*add[ \t]*\([ \t]*["'](\w+)["'][ \t]*,[ \t]*(.+)$""")   # add("implementation", ...)
+# add("implementation", ...); nama konfigurasi dinamis (`variant.name + "Implementation"`) = tak diketahui
+_ADD_CALL = re.compile(r"""^[ \t]*+add[ \t]*+\([ \t]*+(?:["'](\w+)["']|[^,"'\n]++(?:["']\w*["'])?)[ \t]*+,[ \t]*+(.+)$""")
 LOCKFILE, BUILDSCRIPT_LOCKFILE = "gradle.lockfile", "buildscript-gradle.lockfile"
 CONVENTION_DIRS = ("build-logic", "buildSrc")   # convention plugin: dependensinya alat build
 PROPERTIES = "gradle.properties"
@@ -61,6 +62,7 @@ _STRING = gradle_project._STRING
 _STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
 _BLOCK_SPLIT = re.compile(rf"({_STRING})|([{{}};])")
 _STRING_COORD = re.compile(rf"""["']{_COORD}(?::(?P<version>[^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
+_MAP_VERSION_VAR = re.compile(r"""^\s*+,\s*+version\s*+[:=]\s*+([A-Za-z_][\w.]*+)\s*+(?:[),]|$)""")   # version: v
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
                         r"""(?:\s*,\s*version\s*[:=]\s*["']([^"']+)["'])?""")
 _ACCESSOR = re.compile(r"^(\w+\.(?:bundles\.)?[\w.]+?)(?:\.(?:get|asProvider)\(\))?[\s),]*$")   # libs.x, deps.y
@@ -77,6 +79,12 @@ _KOTLIN_MODULE = re.compile(r"""^kotlin\s*\(\s*["']([\w\-]+)["']""")   # kotlin(
 _EXPR_TAIL = re.compile(r"^\s*+(?:\+|\.[A-Za-z_])")   # string diikuti `+ ...` / `.replace(..)` = ekspresi
 _CONCAT_VAR = re.compile(r"^\s*+\+\s*+([A-Za-z_][\w.]*+)(?![\w.(])\s*+(?:[),]|$)")   # `+ nama` lalu selesai
 EXPRESSION = "versi dari ekspresi"
+DYNAMIC_CONFIG = "<konfigurasi dinamis>"
+MAX_VALUE_LEN = 256    # nilai hasil `$x` lebih panjang = bukan versi / koordinat wajar, tidak diekspansi
+MAX_OBJECT_DEPTH = 8   # `object` bersarang di buildSrc
+MAX_BUNDLE = 200       # isi satu bundle catalog; lebih = tidak wajar, rujukannya muncul sebagai tak dikenali
+_FORCE = re.compile(r"""^[ \t]*+(?:resolutionStrategy\.)?force[ \t]*+\(?[ \t]*+(["'].*)$""")   # force 'g:n:v'
+FORCED = "versi dipaksa resolutionStrategy.force"
 MAX_JOIN = 10   # satu dependensi tak wajar ditulis lebih dari ini
 # nilai literal harus menutup pernyataan: `"4.0" + suffix` = ekspresi, tidak dibaca (bukan "4.0")
 _VALUE_END = r"""(?=[ \t]*(?:[\n;}]|$))"""
@@ -195,8 +203,8 @@ def _reassignments(text: str) -> list[tuple[str, str | None]]:
 def _map_values(text: str) -> list[tuple[str, str]]:
     """Gaya Groovy lama: `deps.okhttp = "..."` dan map satu tingkat `ext.deps = [okhttp: "g:n:$ver"]` ->
     ("deps.okhttp", nilai). Map bersarang tidak dibaca (barisnya muncul sebagai tak dikenali)."""
-    pairs = re.findall(r"""(?<![\w.])([A-Za-z_]\w*(?:\.\w+)+)\s*=\s*["']([^"'\n]+)["']""" + _VALUE_END, text)
-    for name, body in re.findall(r"""\b([A-Za-z_][\w.]*)\s*=\s*\[([^\[\]]*)\]""", text):
+    pairs = re.findall(r"""(?<![\w.])([A-Za-z_]\w*+(?:\.\w++)++)\s*+=\s*+["']([^"'\n]++)["']""" + _VALUE_END, text)
+    for name, body in re.findall(r"""(?<![\w.])([A-Za-z_][\w.]*+)\s*+=\s*+\[([^\[\]]*+)\]""", text):
         pairs += [(f"{name}.{k}", v) for k, v in
                   re.findall(r"""\b(\w+)\s*:\s*["']([^"'\n]*)["'](?=\s*(?:,|$))""", body.strip())]
     return pairs
@@ -298,7 +306,7 @@ def _one_catalog(prefix: str, rel: str, data: dict) -> tuple[dict, dict, list[De
         else:
             problems.append(Dep(f"{rel}: {alias}"[:MAX_SNIPPET], None, "unknown", rel, CATALOG_ENTRY_UNREADABLE))
     bundles = {prefix + _norm_alias(b): [prefix + _norm_alias(a) for a in v if isinstance(a, str)]
-               for b, v in _table(data, "bundles").items() if isinstance(v, list)}
+               for b, v in _table(data, "bundles").items() if isinstance(v, list) and len(v) <= MAX_BUNDLE}
     return libs, bundles, problems
 
 
@@ -331,7 +339,9 @@ def _literals(rest: str, props: dict[str, str]) -> list[tuple[str, str | None, s
     if (m := _MAP_COORD.search(rest)):
         if _EXPR_TAIL.match(rest[m.end():]):   # version: "1.0" + x
             return [(f"{m.group(1)}:{m.group(2)}", None, EXPRESSION)]
-        return [_coord_version(*m.groups(), props)]
+        g, n, v = m.groups()
+        var = None if v else _MAP_VERSION_VAR.match(rest[m.end():])
+        return [_coord_version(g, n, "${" + var.group(1) + "}" if var else v, props)]
     if (k := _KOTLIN_MODULE.match(rest)):
         return [(f"org.jetbrains.kotlin:kotlin-{k.group(1)}", None, "versi mengikuti plugin Kotlin")]
     ref = _NAME_REF.match(rest)
@@ -379,7 +389,8 @@ def join_open_parens(text: str) -> str:
         head = _DEP_STMT.match(line)
         balance = _paren_balance(line) if head and config_scope(head.group("quoted") or head.group("bare")) else 0
         joined = 0
-        while balance > 0 and i < len(lines) and joined < MAX_JOIN:
+        # kurung belum ditutup, atau Groovy `implementation 'a:b:1',` yang berlanjut ke baris berikutnya
+        while (balance > 0 or (head and line.rstrip().endswith(","))) and i < len(lines) and joined < MAX_JOIN:
             line, balance, i, joined = f"{line} {lines[i].strip()}", balance + _paren_balance(lines[i]), i + 1, joined + 1
         out.append(line)
     return "\n".join(out)
@@ -400,7 +411,7 @@ def _dependency_stmt(stmt: str, in_buildscript: bool) -> tuple[str, str, str] | 
     if split is None:
         return None
     config, rest = split
-    scope = config_scope(config) or _custom_config_scope(config, rest)
+    scope = "unknown" if config == DYNAMIC_CONFIG else config_scope(config) or _custom_config_scope(config, rest)
     if scope is None or (config == "classpath" and not in_buildscript) or not rest or rest[0] in ".=":
         return None
     return config, scope, rest
@@ -409,7 +420,7 @@ def _dependency_stmt(stmt: str, in_buildscript: bool) -> tuple[str, str, str] | 
 def _split_stmt(stmt: str) -> tuple[str, str] | None:
     """(nama konfigurasi, sisa): `add("implementation", ...)` atau `implementation(...)` / `"implementation"(...)`."""
     if (add := _ADD_CALL.match(stmt)):
-        return add.group(1), add.group(2).strip()
+        return add.group(1) or DYNAMIC_CONFIG, add.group(2).strip()
     m = _DEP_STMT.match(stmt)
     return (m.group("quoted") or m.group("bare"), m.group("rest").strip()) if m else None
 
@@ -540,7 +551,7 @@ def _object_vals(text: str) -> list[tuple[str, str]]:
             pairs.append((".".join([s for s, _ in stack] + [val.group(1)]), val.group(2)))
         obj = re.search(r"\bobject\s+(\w+)", bare)
         opens = bare.count("{")
-        if obj and opens:
+        if obj and opens and len(stack) < MAX_OBJECT_DEPTH:
             stack.append((obj.group(1), depth))
         depth += opens - bare.count("}")
         while stack and depth <= stack[-1][1]:
@@ -558,9 +569,12 @@ def _expand(key: str, value: str, consts: dict[str, str]) -> str:
         for i in range(len(scopes), -1, -1):
             hit = consts.get(".".join([*scopes[:i], ref]))
             if hit is not None:
-                return hit
+                return hit if len(hit) <= MAX_VALUE_LEN else m.group(0)
         return m.group(0)
-    return re.sub(r"\$\{([\w.]+)\}|\$(\w+)", one, value)
+    if len(value) > MAX_VALUE_LEN or value.count("$") > MAX_VALUE_LEN // 2:   # bukan versi: hindari ledakan memori
+        return value
+    out = re.sub(r"\$\{([\w.]+)\}|\$(\w+)", one, value)
+    return out if len(out) <= MAX_VALUE_LEN else value
 
 
 def buildsrc_constants(root: Path) -> dict[str, tuple[str, str]]:
@@ -695,15 +709,38 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
             if (skipped := _skipped(f, root)):
                 deps += skipped
                 continue
-            rel = f.relative_to(root).as_posix()
-            found, aliases = _module_deps(_read(f, root), replace(base, rel=rel), cat)
-            deps += found
+            rel, text = f.relative_to(root).as_posix(), _read(f, root)
+            found, aliases = _module_deps(text, replace(base, rel=rel), cat)
+            deps += found + _forced(text, replace(base, rel=rel))
             for a, s in aliases.items():
                 used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
         rel_bf = bf.relative_to(root).as_posix()
         deps += [Dep(f"apply from: {u}"[:MAX_SNIPPET], None, "unknown", rel_bf, SCRIPT_UNREADABLE) for u in unreadable]
-    return deps + [Dep(coord, version, used.get(alias, "unknown"), rel, why)
-                   for alias, (coord, version, why, rel) in cat.libs.items()]
+    return _apply_forced(deps + [Dep(coord, version, used.get(alias, "unknown"), rel, why)
+                                 for alias, (coord, version, why, rel) in cat.libs.items()])
+
+
+def _forced(text: str, bf: BuildFile) -> list[Dep]:
+    """`resolutionStrategy { force 'g:n:v' }` (di mana pun di build file): versi yang benar-benar dipakai Gradle
+    untuk library itu. Ditandai `why=FORCED` sementara, diterapkan di `_apply_forced`."""
+    out = []
+    for stmt in _STATEMENT.findall(join_open_parens(strip_comments(text))):
+        if (m := _FORCE.match(stmt)):
+            out += [Dep(c, v, "unknown", bf.rel, FORCED) for c, v, w in
+                    (_string_coord(x, m.group(1), bf.props) for x in _STRING_COORD.finditer(m.group(1))) if not w]
+    return out
+
+
+def _apply_forced(deps: list[Dep]) -> list[Dep]:
+    """Versi `force` menggantikan versi yang ditulis untuk library yang sama (lokasi menunjuk ke `force`).
+    Library yang hanya di-force (mungkin library turunan) tetap dicek dengan scope tak diketahui."""
+    forced = {d.coord: d for d in deps if d.why == FORCED}
+    if not forced:
+        return deps
+    out = [replace(d, version=forced[d.coord].version, location=forced[d.coord].location)
+           if d.coord in forced and d.why is None else d for d in deps if d.why != FORCED]
+    declared = {d.coord for d in out}
+    return out + [replace(f, why=None) for c, f in forced.items() if c not in declared]
 
 
 def _locked_deps(root: Path, dirs: list[Path]) -> tuple[list[Dep], list[Path]]:

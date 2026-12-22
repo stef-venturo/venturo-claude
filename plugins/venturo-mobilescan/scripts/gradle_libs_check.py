@@ -382,6 +382,39 @@ def _check_audit_round3() -> None:
     assert time.monotonic() - start < 2, "banyak blok dependencies tetap linear"
 
 
+def _check_audit_round4() -> None:
+    """Audit putaran 4: force, koma bersambung Groovy, add() dinamis, version: var di map, input jahat."""
+    import shutil
+    import time
+    from gradle_libs import _build_file_values
+    r = _repo({"settings.gradle": "include ':app'\n",
+               "app/build.gradle": APP + "def okVer = '1.70'\nconfigurations.all { resolutionStrategy {\n"
+                                   "  force 'com.squareup.okhttp3:okhttp:4.12.0', 'org.bouncycastle:bcprov:' + okVer\n"
+                                   "  force 'only:forced:2.0' } }\ndependencies {\n"
+                                   "  implementation 'com.squareup.okhttp3:okhttp:3.0.0',\n      'c:second:2.0'\n"
+                                   "  add(variant.name + 'Implementation', 'z:dyn:1.0')\n"
+                                   "  implementation group: 'g', name: 'mapvar', version: okVer\n}\n"})
+    try:
+        res = collect(gradle_project.detect(r))
+        got = {(d.coord, d.version, d.scope) for d in res["deps"]}
+        want = {("com.squareup.okhttp3:okhttp", "4.12.0", "apk"), ("only:forced", "2.0", "unknown"),
+                ("c:second", "2.0", "apk"), ("z:dyn", "1.0", "unknown"), ("g:mapvar", "1.70", "apk")}
+        assert want <= got, want - got
+        assert ("com.squareup.okhttp3:okhttp", "3.0.0", "apk") not in got, "versi force menggantikan versi tertulis"
+    finally:
+        shutil.rmtree(r)
+    hostile = {"dotted": "a." * HOSTILE_SIZE + "a = 1",
+               "expand": "ext.a = '" + "x" * HOSTILE_SIZE + "'\next.deps = [b: \"" + "$a" * HOSTILE_SIZE + "\"]\n"}
+    for name, text in hostile.items():
+        start = time.monotonic()
+        _build_file_values(text)
+        assert time.monotonic() - start < 1, name
+    nested = "object A {\n val a = \"1\"\n" * HOSTILE_SIZE
+    start = time.monotonic()
+    _object_vals(nested)
+    assert time.monotonic() - start < 2, "object bersarang dalam"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
@@ -390,6 +423,7 @@ def _selfcheck() -> None:
     _check_audit_gaps()
     _check_audit_round2()
     _check_audit_round3()
+    _check_audit_round4()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")
