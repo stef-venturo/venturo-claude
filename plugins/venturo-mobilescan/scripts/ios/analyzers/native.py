@@ -23,7 +23,7 @@ _PAYMENT = "OBJC_CLASS_$_PKPaymentRequest"
 _RELEVANT_SYMBOLS = _KEYCHAIN | {_PAYMENT}
 _AUTH = re.compile(r"/(?:login|auth|oauth2?|signin|token)(?:/|$)", re.I)
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
-_HOST_TEMPLATE_PREFIX = re.compile(r"^(?:\{[a-z0-9_.-]+\}\.)+")
+_HOST_PLACEHOLDER = re.compile(r"\{[a-z0-9_.-]+\}")
 _PERSONAL_DATA = {"NSContactsUsageDescription", "NSHealthShareUsageDescription", "NSHealthUpdateUsageDescription"}
 
 
@@ -32,11 +32,15 @@ def is_tool_domain(host: str) -> bool:
 
 
 def _candidate(host: str) -> bool:
-    # Require a concrete suffix and apply the same SDK filters to that suffix.
-    host = _HOST_TEMPLATE_PREFIX.sub("", host)
+    if _is_placeholder_host(host):
+        return False
+    if "{" in host:
+        # Validate all labels and require a concrete domain after the last template label.
+        if not _DOMAIN.fullmatch(_HOST_PLACEHOLDER.sub("x", host)):
+            return False
+        host = host.rpartition("}")[2].partition(".")[2]
     return (bool(_DOMAIN.fullmatch(host)) and not is_tool_domain(host)
-            and not any(host == d or host.endswith("." + d) for d in _SDK_DOMAINS)
-            and not _is_placeholder_host(host))
+            and not any(host == d or host.endswith("." + d) for d in _SDK_DOMAINS))
 
 
 def backend_urls(strings: list[str]) -> Iterator[tuple[str, str]]:

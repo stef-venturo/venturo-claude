@@ -697,7 +697,11 @@ def _check_ios_template_hosts(ipa: Path) -> None:
     for flutter in (False, True):
         for host, auth in (
             ("{tenant}.app.id", True),
+            ("api-{env}.app.id", True),
+            ("{env}-api.app.id", True),
+            ("api.{env}.app.id", True),
             ("{tenant}.mixpanel.com", False),
+            ("api-{env}.mixpanel.com", False),
             ("{tenant}.{domain}", False),
         ):
             url = f"https://{host}/auth/login"
