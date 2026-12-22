@@ -127,8 +127,9 @@ tempat force itu ditulis (force di `allprojects { }` / `subprojects { }` build f
 versi yang diubah lewat `eachDependency { useVersion(...) }` tidak terbaca tanpa menjalankan Gradle. Modul yang
 foldernya diatur `projectDir` di settings ikut dibaca; yang foldernya tidak terbaca (variabel, di luar repo, atau
 diatur dinamis seperti `children.each`) dicantumkan "tidak dicek". Modul yang punya `gradle.lockfile` memakai versi
-dari lockfile; library yang tidak tercatat di lockfile (mis. alat build di buildscript, buildSrc, build-logic) tetap
-dicantumkan dengan versi yang ditulis. Script `apply from` yang dipakai beberapa modul dibaca untuk tiap modul. Lokasi temuan menunjuk ke file tempat
+dari lockfile; library yang tidak tercatat di lockfile tetap dicantumkan dengan versi yang ditulis. Alat build
+(buildscript, buildSrc, build-logic) punya classpath sendiri, jadi tetap dicantumkan kecuali versinya persis sama dengan
+yang tercatat di lockfile. Script `apply from` yang dipakai beberapa modul dibaca untuk tiap modul. Lokasi temuan menunjuk ke file tempat
 versi ditulis (`buildSrc`, `gradle.properties`, version catalog, atau build file).
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:

@@ -482,6 +482,28 @@ def _check_pr42_review2() -> None:
     assert any("children.each" in d.coord for d in res["uncertain"]), "projectDir dinamis dilaporkan"
 
 
+def _check_buildtool_versions() -> None:
+    """Alat build dengan versi beda dari lockfile app tetap dicantumkan (lanjutan review PR #42)."""
+    res = _collect_files({
+        "settings.gradle": "include ':app'\n",
+        "buildSrc/build.gradle.kts": 'dependencies { implementation("com.squareup.okhttp3:okhttp:3.0.0") }\n',
+        "app/build.gradle": "buildscript { dependencies { classpath 'com.google.guava:guava:31.0.1-jre' } }\n" + APP
+                            + "dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n"
+                              " implementation 'com.google.guava:guava:33.4.0-android' }\n",
+        "app/gradle.lockfile": "com.squareup.okhttp3:okhttp:4.12.0=releaseRuntimeClasspath\n"
+                               "com.google.guava:guava:33.4.0-android=releaseRuntimeClasspath\n"})
+    got = {(d.coord.split(":")[1], d.version, d.scope) for d in res["deps"]}
+    assert {("okhttp", "3.0.0", "build"), ("guava", "31.0.1-jre", "build")} <= got, f"alat build versi lain: {got}"
+    assert {("okhttp", "4.12.0", "apk"), ("guava", "33.4.0-android", "apk")} <= got, got
+    res = _collect_files({
+        "settings.gradle": "include ':app'\n",
+        "buildSrc/build.gradle.kts": 'dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }\n',
+        "app/build.gradle": APP + "dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0' }\n",
+        "app/gradle.lockfile": "com.squareup.okhttp3:okhttp:4.12.0=releaseRuntimeClasspath\n"})
+    assert [(d.version, d.scope) for d in res["deps"] if d.coord.endswith("okhttp")] == [("4.12.0", "apk")], \
+        "versi alat build yang persis sama dengan lockfile tidak dicantumkan dua kali"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
@@ -493,6 +515,7 @@ def _selfcheck() -> None:
     _check_audit_round4()
     _check_pr42_review()
     _check_pr42_review2()
+    _check_buildtool_versions()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")

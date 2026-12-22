@@ -642,11 +642,18 @@ class Scan:
     global_forced: list
     locked: frozenset        # folder modul yang punya gradle.lockfile terbaca
     lock_coords: frozenset   # group:name yang tercatat di lockfile mana pun
+    lock_versions: frozenset = frozenset()   # (group:name, versi) yang tercatat di lockfile mana pun
 
     def keep_when_locked(self, d: Dep) -> bool:
-        """Lockfile menggantikan versi tertulis untuk library yang tercatat di lockfile. Yang tidak tercatat (alat
-        build: buildscript, buildSrc, build-logic) dan entri "tidak dicek" tetap dicantumkan."""
-        return _not_read(d) or d.coord not in self.lock_coords
+        """Lockfile menggantikan versi tertulis untuk library yang tercatat di lockfile. Yang tidak tercatat dan entri
+        "tidak dicek" tetap dicantumkan. Alat build (buildscript, buildSrc, build-logic) punya classpath sendiri,
+        terpisah dari lockfile app: dibuang hanya bila versinya persis sama dengan yang tercatat (okhttp 3.0.0 di
+        buildSrc tetap dicek walau lockfile app berisi okhttp 4.12.0)."""
+        if _not_read(d):
+            return True
+        if d.scope == "build":
+            return (d.coord, d.version) not in self.lock_versions
+        return d.coord not in self.lock_coords
 
 
 def _module_files(scan: Scan, d: Path) -> tuple[list[Dep], dict[str, str]]:
@@ -700,7 +707,7 @@ def _declared_deps(root: Path, dirs: list[Path], locked: list[Dep], locks: list[
     root_bf = gradle_project._build_file(root)
     root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
     scan = Scan(root, cat, consts, root_scripts, _global_forced(root, root_scripts, consts), frozenset(p.parent for p in locks),
-                frozenset(d.coord for d in locked))
+                frozenset(d.coord for d in locked), frozenset((d.coord, d.version) for d in locked))
     shared, used = _convention_deps(root, cat, consts)
     modules: list[Dep] = []
     for d in dirs:
