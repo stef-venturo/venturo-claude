@@ -32,8 +32,20 @@ from ios.common import public  # noqa: E402
 import render as rnd         # noqa: E402  (renderer)
 from doctor import check_python, doctor, ios_ready  # noqa: E402  (cek tool di mesin)
 
-VERSION = "0.3"
+PLUGIN_JSON = HERE.parent / ".claude-plugin" / "plugin.json"
+
+
+def plugin_version() -> str:
+    """Versi dari plugin.json (satu sumber, ikut naik bersama rilis plugin). Tak terbaca = "?"."""
+    try:
+        return str(json.loads(PLUGIN_JSON.read_text(encoding="utf-8"))["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "?"
+
+
+VERSION = plugin_version()
 EXIT_IOS_LIMITED = 3
+EXIT_CODE_LIMITED = 3   # --fail-under: target tak diberi skor (kode app tak terbaca / lintas platform)
 # gitleaks: env eksplisit menang, selain itu cari di PATH (instalasi normal brew/distro)
 GITLEAKS = Path(os.environ.get("MOBILESCAN_GITLEAKS") or shutil.which("gitleaks") or "gitleaks")
 
@@ -307,18 +319,53 @@ def scan_source(repo: Path, use_gitleaks: bool = True) -> dict | None:
     import osv
     import source_config
     import source_scan
-    if not (repo / "pubspec.yaml").is_file():
-        print(f"pubspec.yaml tak ada di {repo}; tunjuk folder app Flutter (yang berisi pubspec.yaml)",
-              file=sys.stderr)
+    flutter = (repo / "pubspec.yaml").is_file()
+    project = None if flutter else _gradle_project(repo)
+    if not flutter and project is None:
         return None
     try:
-        rep = source_scan.scan(repo, GITLEAKS, use_gitleaks)
+        rep = source_scan.scan(repo, GITLEAKS, use_gitleaks, project)
     except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         print(f"scan source gagal: {e}", file=sys.stderr)
         return None
-    rep["config"] = source_config.scan(repo)   # manifest/NSC/gradle: aturan + CVSS sama dengan scan APK
-    rep["libraries"] = osv.scan(repo)          # pubspec.lock vs DB OSV lokal; tanpa jaringan
+    if flutter:
+        rep["config"] = source_config.scan(repo)   # manifest/NSC/gradle: aturan + CVSS sama dengan scan APK
+        rep["libraries"] = osv.scan(repo)          # pubspec.lock vs DB OSV lokal; tanpa jaringan
+        return rep
+    rep["config"] = (source_config.scan(project.root, project.app_module) if project.app_module
+                     else {"found": False, "reason": LIBRARY_REPO_REASON})
+    rep["libraries"] = {"ran": False, "reason": GRADLE_LIBS_REASON}
     return rep
+
+
+LIBRARY_REPO_REASON = ("repo library Android (tanpa modul com.android.application): yang dicek hanya secret "
+                       "dan file kredensial; konfigurasi app dicek di repo app yang memakainya")
+GRADLE_LIBS_REASON = "celah library Gradle belum dicek (dukungan dependensi Gradle menyusul)"
+
+
+def _git_toplevel(repo: Path) -> Path | None:
+    """Root git repo (batas atas mencari settings.gradle); None = bukan repo git."""
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _gradle_project(repo: Path):
+    """Project Gradle untuk --source repo native. None = sudah dilaporkan ke stderr (bukan repo / perlu pilih)."""
+    import gradle_project
+    try:
+        # batas atas settings.gradle: root git; bukan repo git = folder yang ditunjuk saja (jangan naik ke ~ atau /).
+        # Root Gradle bernama android/: folder induknya dicek (pubspec.yaml / package.json lintas platform).
+        project = gradle_project.detect(repo, _git_toplevel(repo) or repo)
+    except (gradle_project.ChooseModule, gradle_project.NotNativeRepo) as e:
+        print(str(e), file=sys.stderr)
+        return None
+    except OSError as e:
+        print(f"repo Gradle tak bisa dibaca: {e}", file=sys.stderr)
+        return None
+    if project is None:
+        print(f"{repo} bukan repo Flutter (pubspec.yaml) atau repo Android Gradle (settings.gradle + modul "
+              "com.android.application / com.android.library)", file=sys.stderr)
+    return project
 
 
 def to_json(data) -> str:
@@ -370,13 +417,16 @@ def report_set(comb: dict) -> dict[str, str]:
 def run_combined(apk_report: dict, apk: Path, repo: Path, a: argparse.Namespace) -> int:
     """APK + source jadi satu laporan (merge deterministik). Skor dari APK."""
     import merge
-    import source_scan
+    import version_match
     status("  scan source (secret riwayat git + konfigurasi + library), bisa beberapa menit di repo besar ...")
     src = scan_source(repo, not a.no_gitleaks)
     if src is None:
         return 2
     comb = merge.merge(apk_report, src)
-    comb["version"] = source_scan.version_check(repo, (apk_report.get("target") or {}).get("version_name"))
+    native = bool(src.get("gradle"))
+    comb["version"] = version_match.version_check(Path(src["repo"]) if native else repo,
+                                                 (apk_report.get("target") or {}).get("version_name"),
+                                                 (src.get("config") or {}).get("version_name"), native)
     fmt = a.format or SOURCE_DEFAULT_FORMAT
     out_dir = Path(a.out_dir).expanduser() if a.out_dir else apk.parent
     remember("gabungan", comb, comb["merged"], (comb["package"] or comb["application_id"],
@@ -446,12 +496,12 @@ def unscored_reason(summary: dict) -> str:
 
 
 def fail_under_gate(score: int | None, threshold: int | None, name: str, reason: str | None = None) -> int:
-    """Kembalikan 1 bila skor di bawah ambang. Lewati target tanpa skor dengan pesan."""
+    """1 bila skor di bawah ambang, EXIT_CODE_LIMITED bila target tak diberi skor (tak bisa dibuktikan lolos)."""
     if threshold is None:
         return 0
     if score is None:
-        print(f"[mobilescan] --fail-under dilewati: {name} tak diberi skor ({reason or UNSCORED_DEFAULT})", file=sys.stderr)
-        return 0
+        print(f"GAGAL: {name} tak diberi skor ({reason or UNSCORED_DEFAULT})", file=sys.stderr)
+        return EXIT_CODE_LIMITED
     if score < threshold:
         print(f"GAGAL: skor {score} < ambang {threshold}", file=sys.stderr)
         return 1
@@ -599,11 +649,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stdout", action="store_true",
                     help="cetak hasil ke stdout (bukan file) untuk pipeline; --format json|html (default json)")
     ap.add_argument("--fail-under", type=int, metavar="N",
-                    help="exit 1 bila skor < N, exit 3 bila skor lolos tetapi cakupan kode iOS terbatas")
+                    help="exit 1 bila skor < N, exit 3 bila app tak diberi skor atau cakupan kode iOS terbatas")
     ap.add_argument("-q", "--quiet", action="store_true", help="output minimal (ringkasan ke stderr)")
     ap.add_argument("--open", action="store_true", help="buka laporan HTML di browser setelah selesai")
     ap.add_argument("--source", metavar="REPO",
-                    help="scan kebocoran dari repo Flutter (gitleaks riwayat+file tanpa membaca nilai secret, file kredensial ter-commit)")
+                    help="scan kebocoran dari repo Flutter atau Android Gradle (gitleaks riwayat+file tanpa membaca nilai "
+                         "secret, file kredensial ter-commit, konfigurasi Android)")
     ap.add_argument("--update-osv", action="store_true",
                     help="unduh database celah library Dart (OSV, ~25 KB) ke ~/.venturo; hanya bila user setuju")
     ap.add_argument("--selfcheck", action="store_true", help="tes aturan classifier + renderer, tanpa APK")

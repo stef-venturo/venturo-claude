@@ -2,7 +2,9 @@
 
 Scan keamanan statis **Android (APK) dan iOS (IPA)** secara deterministik tanpa AI.
 Laporan memuat temuan OWASP MASVS/MSTG dan skor 0–100 untuk aplikasi native maupun
-Flutter. Bila DEX APK native tidak terbaca, skor tidak tersedia. Skill `mobilescan`
+Flutter. Skor tidak tersedia bila kode utama app tidak terbaca: DEX APK native atau `libapp.so` Flutter
+tidak ada/terlalu besar, atau app dibuat dengan React Native, Cordova/Ionic/Capacitor, Xamarin/.NET MAUI,
+atau Unity (kodenya ada di JavaScript/C#, bukan DEX). Skill `mobilescan`
 membaca JSON untuk membantu pengguna menentukan perbaikan di source code.
 
 Plugin ini **opsional**: tidak dipasang oleh `arsenal-setup.sh`. Pasang kalau kamu
@@ -110,7 +112,7 @@ Di Claude Code: `/mobilescan` atau minta "cek keamanan APK ini". Skill akan:
 
 1. cek prasyarat (`--selfcheck`),
 2. scan APK yang kamu tunjuk, baca JSON-nya,
-3. kalau repo Flutter-nya ada, scan kebocoran secret di file dan riwayat git
+3. kalau repo-nya ada (Flutter atau Android Gradle), scan kebocoran secret di file dan riwayat git
    (nilai secret tidak pernah dibaca Claude: gitleaks hanya mengeluarkan hash bergaram, bukan nilainya),
 4. melaporkan temuan, memetakan ke file source, dan menyusun draft tiket untuk temuan
    yang menjadi urusan backend.
@@ -138,7 +140,33 @@ Kotlin/Java dari `classes.dex` tanpa decompile: string yang dipakai kode dan met
 kelas yang bukan library dikenal. Dari situ dicek secret ber-prefiks khas, key Supabase/JWT/Google, URL http,
 transformasi Cipher lemah (DES, RC4, AES/ECB) dan RSA PKCS#1, WebView dengan JavaScript, obfuscation R8, serta
 postur baik (AES-GCM, Android Keystore, pin `sha256/` OkHttp). Belum dicek di app native: MD5/SHA-1, `"AES"` tanpa
-mode, Sentry setUser, pelacakan lokasi, dan log. Scan source (`--source`) masih khusus repo Flutter.
+mode, Sentry setUser, pelacakan lokasi, dan log. Kode C/C++ di library `.so` milik app (NDK) belum dibaca,
+hanya namanya yang dicocokkan dengan lib keamanan yang dikenal.
+
+`--source` menerima repo Flutter (folder berisi `pubspec.yaml`) atau repo Android Gradle. Di repo Gradle,
+modul app dikenali dari plugin `com.android.application` (termasuk alias version catalog), bukan dari nama
+folder `app`. Kalau ada lebih dari satu modul app, scan berhenti dan menyebut daftarnya; jalankan ulang dengan
+`--source <repo>/<modul>`. Project satu modul (plugin app di `build.gradle(.kts)` root, di sebelah
+`settings.gradle`) juga dikenali. Folder `android/` milik repo Flutter, React Native, atau Cordova/Capacitor
+ditolak, karena kode Dart/JavaScript di folder induknya ikut APK: untuk Flutter jalankan `--source` ke root
+repo Flutter; repo React Native / Cordova / Capacitor belum didukung lewat `--source` (scan APK-nya saja).
+Repo library murni (hanya `com.android.library`) cukup dicek secret dan file
+kredensialnya. Yang dianggap ikut ke APK: `src/<varian>/` semua modul Android kecuali source set tes,
+`build.gradle(.kts)` semua modul Android, termasuk library (nilai `buildConfigField` / `resValue` masuk APK),
+`google-services.json` modul app,
+dan `secrets.properties` / `local.defaults.properties` plugin Secrets Gradle (`secrets.properties` juga masuk
+daftar file kredensial). Library di repo yang sama dianggap dipakai app (arah aman). Konfigurasi dibaca dari
+manifest dan gradle modul app: minSdk/targetSdk berupa angka atau `libs.versions.*` dari
+`gradle/libs.versions.toml`; ekspresi lain ditandai tak pasti. Manifest per flavor / build type dicatat
+"cek di APK varian itu". Kode Kotlin/Java dari source tidak dibaca, dan celah library Gradle belum dicek.
+Di laporan gabungan, paket APK dicocokkan dengan `applicationId` plus `applicationIdSuffix`, dan versi dicek
+dari git tag lalu `versionName`.
+
+App lintas platform dikenali dari nama file di APK: React Native (`assets/index.android.bundle`,
+`libreactnativejni.so`/`libreactnative.so`), Cordova/Ionic/Capacitor (`cordova.js` di `assets/www` atau
+`assets/public`, `assets/capacitor.config.json`), Xamarin/.NET MAUI (`libmonodroid.so`, `libmonosgen-2.0.so`,
+`libxamarin-app.so`), dan Unity (`libunity.so`, `libil2cpp.so`). App seperti ini tidak diberi skor, dan
+laporan menyebut framework, letak kodenya, dan alasannya. Temuan dari manifest dan secret tetap dilaporkan.
 
 Batas scan secret: gitleaks tidak membaca file biner (`classes.dex`, `resources.arsc`, framework native),
 arsip di dalam app, gambar/svg/pdf/`node_modules`, file teks UTF-16, git stash, submodule, pesan commit,
@@ -166,7 +194,8 @@ Langsung dari terminal, tanpa Claude:
 
 Untuk IPA, exit `2` berarti input tidak valid atau scan gagal (misalnya memori atau disk habis).
 Dengan `--fail-under N`, exit `1` jika skor di bawah N, termasuk saat cakupan terbatas.
-Jika skor memenuhi ambang tetapi cakupan kode iOS terbatas, exit `3`.
+Jika skor memenuhi ambang tetapi cakupan kode iOS terbatas, exit `3`. App yang tidak diberi skor
+(kode utama tidak terbaca atau app lintas platform, lihat di atas) juga exit `3`, karena lolos ambang tidak bisa dibuktikan.
 Laporan tetap tersedia untuk exit `1` dan `3`. Tanpa ambang, scan yang selesai menghasilkan
 exit `0` meskipun cakupan terbatas. Periksa `scan_meta.code_limited` dan alasan di laporan.
 
@@ -189,6 +218,8 @@ Secret dan file kredensial di luar folder itu tetap dilaporkan, tapi di bagian t
   (rakit laporan), `render.py` (HTML, dipakai APK & iOS), `render_source.py` (HTML scan source / gabungan, hanya bila diminta), `merge.py`
   (gabung APK + source jadi satu laporan, deterministik), `history.py` (ID temuan tetap,
   riwayat scan lokal, perbandingan, status; hanya stdlib), `source_scan.py` (scan repo),
+  `gradle_project.py` (repo Android Gradle: modul app dan file yang ikut APK), `version_match.py` (versi APK
+  vs repo), `cross_platform.py` (deteksi app React Native/Cordova/Xamarin/Unity),
   `ios_bridge.py` (jembatan: petakan temuan iOS ke skema `Findings` + skor di sini),
   `ios/` (alur pemeriksaan IPA dan modul analisis di bawah).
   `firebase_guidance.py` menyimpan panduan verifikasi Firebase untuk kedua platform. Cek mandiri:

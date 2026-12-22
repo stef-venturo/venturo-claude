@@ -80,6 +80,15 @@ def _check_remember() -> None:
         assert [f["id"] for f in diff["fixed"]] == ["S-1"] and cli.history_line(diff).endswith("0 baru, 1 beres, 0 masih ada")
 
 
+def _check_native_source_modules() -> None:
+    """Modul FEI-143: deteksi app lintas platform dan repo Android Gradle (+ scan ujung ke ujung)."""
+    import cross_platform
+    import gradle_project
+    cross_platform._selfcheck()
+    gradle_project._selfcheck()
+    gradle_project._selfcheck_scan(cli.GITLEAKS if cli.GITLEAKS.is_file() else None)
+
+
 def run_selfcheck(ap: argparse.ArgumentParser) -> int:
     """--selfcheck: tes aturan, renderer, dan modul lain tanpa APK, lalu tampilkan doctor."""
     if not cli.check_python()[0]:   # tes aturan butuh lib wajib (cvss); tanpa itu tampilkan `cara:` saja
@@ -100,6 +109,7 @@ def run_selfcheck(ap: argparse.ArgumentParser) -> int:
     cli.gitleaks_run._selfcheck(str(cli.GITLEAKS) if cli.GITLEAKS.is_file() else None)
     import source_config
     source_config._selfcheck()
+    _check_native_source_modules()
     import osv
     osv._selfcheck()
     import render_source
@@ -136,14 +146,15 @@ def _check_cli_helpers(ap: argparse.ArgumentParser) -> None:
     assert sorted(rs) == ["apk", "gabungan", "source"] and all("<html" in h for h in rs.values()), "3 laporan"
     assert "lib/k.dart" not in rs["apk"] and "lib/k.dart" in rs["gabungan"], "laporan APK tak boleh memuat isi repo"
     assert cli._slug({"apk": {"target": {"app_name": "Todo App!"}}}) == "todo-app"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", cli.VERSION), f"-V harus versi plugin.json, bukan {cli.VERSION}"
     with tempfile.TemporaryDirectory() as td:   # review: nama berversi tak boleh terpotong
         with redirect_stdout(io.StringIO()):
             cli.write_report({}, "<p>", Path(td) / "combined-app-1.2.0", "both", False)
         assert sorted(p.name for p in Path(td).iterdir()) == ["combined-app-1.2.0.html", "combined-app-1.2.0.json"]
     assert cli._slug({"apk": {"target": {"app_name": "待办"}}, "package": "com.x.todo"}) == "com-x-todo", "non-Latin -> paket"
-    gate = GATE_THRESHOLD   # Tanpa skor atau tanpa ambang, pemeriksaan skor dilewati.
+    gate = GATE_THRESHOLD   # Tanpa ambang: dilewati. Tanpa skor: gagal, kode app tak bisa dibuktikan lolos.
     assert [cli.fail_under_gate(gate - 1, gate, "a"), cli.fail_under_gate(gate + 1, gate, "a"),
-            cli.fail_under_gate(None, gate, "a"), cli.fail_under_gate(gate, None, "a")] == [1, 0, 0, 0], "gate --fail-under"
+            cli.fail_under_gate(None, gate, "a"), cli.fail_under_gate(gate, None, "a")] == [1, 0, cli.EXIT_CODE_LIMITED, 0], "gate --fail-under"
     assert [cli.scan_mode("a.apk", "repo"), cli.scan_mode(None, "repo"), cli.scan_mode("a.apk", None)] == [
         "combined", "source", "apk"], "APK + repo wajib jadi satu laporan"
     assert cli.SOURCE_DEFAULT_FORMAT == "json", "laporan HTML source tidak boleh dibuat tanpa diminta"

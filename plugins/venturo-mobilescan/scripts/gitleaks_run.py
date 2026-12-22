@@ -47,6 +47,9 @@ NOT_SCANNED_REPO = NOT_SCANNED[2:] + (
     "pesan commit, dan secret yang hanya ada di merge commit",
     "symlink asset yang menunjuk ke luar repo, dan file flavor Android (src/<flavor>/) yang di-gitignore",
     ".gitattributes yang di-ignore (bisa menyembunyikan riwayat file)")
+# repo Gradle: src/<varian>/ yang di-gitignore TETAP dipindai (gradle_project.Project.ignored_roots)
+NOT_SCANNED_REPO_NATIVE = tuple("symlink yang menunjuk ke luar repo" if x.startswith("symlink asset") else x
+                                for x in NOT_SCANNED_REPO)
 _STR = ("RuleID", "Description", "File", "SymlinkFile", "Commit", "Date")
 TEMPLATE = ("[{{- range $i, $f := . }}{{ if $i }},{{ end }}{"
             + ",".join(f'"{k}":{{{{ $f.{k} | toJson }}}}' for k in _STR)

@@ -18,8 +18,12 @@ from rules import apply_rules, rasp_view
 from rules_dart import NOT_OBF_TITLE, _backend_key_findings
 from dex_strings import SRC_DEX, mine_dex
 from controls import apk_controls as _controls, is_native
+import cross_platform
 
 UNSCORED_DEX_BLIND = "kode Kotlin/Java (DEX) tak terbaca"
+UNSCORED_DART_BLIND = ("kode Dart tak terbaca (tak ada libapp.so, biasanya build debug, atau libapp.so melebihi "
+                       "batas ukuran analisis); yang dinilai cuma manifest, jadi skor bisa terlihat aman padahal "
+                       "kode app belum diperiksa")
 
 # dipakai cli.py lewat `import mobilescan as fscan`
 __all__ = ["apk_facts", "mine_strings", "mine_dex", "run_gitleaks", "Findings", "apply_rules",
@@ -73,6 +77,9 @@ def _apk_target(facts: dict) -> dict:
         "manifest": {"usesCleartextTraffic": facts.get("cleartext_attr"),
                      "allowBackup": facts.get("allow_backup_attr"),
                      "networkSecurityConfig": bool((facts.get("nsc") or {}).get("found"))},
+        # hanya bila ada, supaya JSON app biasa tidak berubah
+        **({"cross_platform": cross_platform.labels(facts["cross_platform"])}
+           if facts.get("cross_platform") else {}),
     }
 
 
@@ -82,11 +89,21 @@ def _static_tools(re_facts: dict, F) -> list:
             + ([code] if re_facts else []))
 
 
+def _unscored_reason(facts: dict, re_facts: dict) -> str | None:
+    """Alasan APK tak diberi skor, None = dinilai. Lintas platform dicek dulu karena alasannya paling spesifik."""
+    if facts.get("cross_platform"):
+        return cross_platform.unscored_reason(facts["cross_platform"], bool(facts.get("is_flutter")))
+    if re_facts:
+        return None
+    return UNSCORED_DEX_BLIND if is_native(facts) else UNSCORED_DART_BLIND
+
+
 def _apk_summary(facts: dict, re_facts: dict, F) -> dict:
-    # APK Flutter selalu dinilai. APK native hanya bila kodenya terbaca: tanpa DEX yang terbaca yang dicek
-    # cuma manifest, jadi skor 100 menyesatkan dan --fail-under lolos padahal kode tak dicek (review PR #34).
-    in_scope = not is_native(facts) or bool(re_facts)
-    unscored = {} if in_scope else {"unscored_reason": UNSCORED_DEX_BLIND}
+    # Dinilai hanya bila kode utama app terbaca (DEX untuk native, libapp.so untuk Flutter) dan app bukan lintas
+    # platform: kalau cuma manifest yang dicek, skor 100 menyesatkan (review PR #34, FEI-143).
+    reason = _unscored_reason(facts, re_facts)
+    in_scope = reason is None
+    unscored = {} if in_scope else {"unscored_reason": reason}
     return {"score": compute_score(F.items, in_scope), "in_scope": in_scope, **unscored,
             "counts": {s: sum(1 for x in F.items if x["severity"] == s and not x.get("positive")) for s in SEV_PENALTY},
             "good": sum(1 for x in F.items if x.get("positive")),
@@ -558,6 +575,21 @@ def _check_report_summary(facts, re_facts, F, goods) -> dict:
     return rep
 
 
+def _check_cross_platform(facts) -> None:
+    """App lintas platform tak diberi skor walau DEX/libapp.so terbaca; alasan menyebut framework + letak kode."""
+    rn = build("r.apk", {**facts, "is_flutter": False, "cross_platform": ["react-native"]},
+               {"re_source": "dex-strings", "app_classes": 3}, Findings())
+    reason = rn["summary"]["unscored_reason"]
+    assert rn["summary"]["score"] is None and "React Native" in reason and "index.android.bundle" in reason \
+        and "Kotlin/Java (DEX)" in reason, reason
+    assert rn["target"]["cross_platform"] == ["React Native"]
+    unity_fl = build("u.apk", {**facts, "is_flutter": True, "cross_platform": ["unity"]}, {"re_source": "strings"},
+                     Findings())["summary"]["unscored_reason"]
+    assert "Unity" in unity_fl and "Dart" in unity_fl, "Flutter + Unity: alasan menyebut kode Dart"
+    plain = build("p.apk", {**facts, "is_flutter": True}, {"re_source": "strings"}, Findings())
+    assert "cross_platform" not in plain["target"], "JSON app biasa tidak berubah"
+
+
 def _check_scope_and_caps(facts) -> None:
     """APK native dinilai hanya bila DEX terbaca (FEI-136, review PR #34) dan soft-cap HIGH suspected."""
     native = {**facts, "is_flutter": False}
@@ -567,11 +599,13 @@ def _check_scope_and_caps(facts) -> None:
     assert blind["score"] is None and blind["in_scope"] is False, "DEX tak terbaca tak boleh dapat skor (fail-open)"
     assert blind["unscored_reason"] == UNSCORED_DEX_BLIND, blind
     flutter_debug = build("d.apk", {**facts, "is_flutter": True}, {}, Findings())["summary"]
-    assert flutter_debug["in_scope"] is True and "unscored_reason" not in flutter_debug, "Flutter tetap seperti dulu"
+    assert flutter_debug["score"] is None and flutter_debug["unscored_reason"] == UNSCORED_DART_BLIND, \
+        "Flutter tanpa libapp.so terbaca cuma manifest yang dinilai: tanpa skor (FEI-143)"
+    _check_cross_platform(facts)
     # P4+: HIGH suspected saja → soft-cap 85 (bukan floor 70)
     S = Findings()
     S.add("libapp-strings", "high", "suspected", "MSTG-CRYPTO-2", "cbc", "libapp.so", "x", "pakai GCM", impact="y")
-    assert build("s", {"is_flutter": True, "target_sdk": 36}, {}, S)["summary"]["score"] == HIGH_SOFT_CAP, "suspected-high must soft-cap at 85"
+    assert build("s", {"is_flutter": True, "target_sdk": 36}, {"re_source": "strings"}, S)["summary"]["score"] == HIGH_SOFT_CAP, "suspected-high must soft-cap at 85"
 
 
 def _check_absent_attrs() -> None:

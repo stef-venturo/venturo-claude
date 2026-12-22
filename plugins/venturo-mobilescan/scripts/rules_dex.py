@@ -270,11 +270,11 @@ def _check_review_pr34() -> None:
 
 
 def _check_blind_native_report() -> None:
-    """DEX tak terbaca: tanpa skor, banner 'tidak terbaca' (bukan 'versi lama'), gate dilewati dengan alasan."""
+    """DEX tak terbaca: tanpa skor, banner 'tidak terbaca' (bukan 'versi lama'), gate gagal dengan alasan."""
     import io
     from contextlib import redirect_stderr
 
-    from cli import fail_under_gate
+    from cli import EXIT_CODE_LIMITED, fail_under_gate
     from findings import HIGH_FLOOR
     from mobilescan import UNSCORED_DEX_BLIND, build
     from render import render
@@ -286,5 +286,5 @@ def _check_blind_native_report() -> None:
     assert "/100" not in html.split("</header>")[0], "tanpa angka skor"
     err = io.StringIO()
     with redirect_stderr(err):
-        assert fail_under_gate(rep["summary"]["score"], HIGH_FLOOR, "n.apk", rep["summary"].get("unscored_reason")) == 0
+        assert fail_under_gate(rep["summary"]["score"], HIGH_FLOOR, "n.apk", rep["summary"].get("unscored_reason")) == EXIT_CODE_LIMITED
     assert UNSCORED_DEX_BLIND in err.getvalue(), "pesan gate menyebut alasan sebenarnya"

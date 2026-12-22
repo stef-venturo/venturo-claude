@@ -65,8 +65,10 @@ untuk memasangnya. Exit 1 = yang wajib kurang, berhenti di sini.
 |---|---|---|
 | Scan APK statik | python + androguard + cvss (wajib) | berhenti, beri baris `cara:` dari doctor |
 | Secret di APK | gitleaks | dilewati; `scan_meta.gitleaks.ran=false` + alasannya. **Bukan berarti bersih** |
-| Kode Dart | `libapp.so` di APK (build rilis) | build debug: temuan kode Dart (kripto, pinning, host, obfuscation) dilewati, laporan memberi tahu |
-| Kode Kotlin/Java (APK native) | `classes.dex` di APK, total maks 128 MB | DEX tak ada/terlalu besar/rusak: temuan kode native dilewati, laporan memberi tahu |
+| Kode Dart | `libapp.so` di APK (build rilis) | build debug: temuan kode Dart (kripto, pinning, host, obfuscation) dilewati, tanpa skor, laporan memberi tahu |
+| Kode Kotlin/Java (APK native) | `classes.dex` di APK, total maks 128 MB | DEX tak ada/terlalu besar/rusak: temuan kode native dilewati, tanpa skor, laporan memberi tahu |
+| App lintas platform | (tidak didukung) | React Native, Cordova/Ionic/Capacitor, Xamarin/MAUI, Unity: kode JS/C# tak dibaca, tanpa skor; `target.cross_platform` + `summary.unscored_reason` menyebut framework dan alasannya. Sampaikan alasan itu ke user apa adanya, jangan sebut app aman |
+| Kode C/C++ (NDK `.so`) | (tidak didukung) | tidak dibaca, hanya nama `.so` dicocokkan dengan lib keamanan dikenal |
 | Scan source | gitleaks + git + repo | lewati bagian source |
 | Scan IPA iOS | file `.ipa` + lib `cvss` (venv yang sama) | tanpa `cvss`: berhenti dengan baris `cara:`; `lief` opsional (lebih teliti) |
 
@@ -85,8 +87,12 @@ Repo hampir selalu ada; APK rilis belum tentu sudah di-build. Aturannya:
   `"$PY" "${CLAUDE_PLUGIN_ROOT}/scripts/cli.py" "<path.apk>" --source "<folder app>" -o "$OUT"`
 - **Hanya repo** -> Langkah 2 saja (tanpa skor).
 - **Hanya APK** -> Langkah 1, lalu Langkah 1b mencari repo-nya.
-- **APK Android native** (`target.flutter=false`) -> Langkah 1 saja. `--source` masih khusus repo Flutter
-  (butuh `pubspec.yaml`); jangan mencari atau men-scan repo Gradle-nya. Temuan kode bersumber
+- **APK Android native** (`target.flutter=false`) -> sama seperti di atas; `--source` menunjuk root repo
+  Gradle (folder `settings.gradle(.kts)`) atau folder modul app. Pesan "lebih dari satu modul app" -> tanya
+  user modul mana, lalu `--source <repo>/<modul>`. Pesan "folder Android dari repo Flutter" -> jalankan ulang
+  ke root repo Flutter yang disebut; "dari app React Native / Cordova/Ionic/Capacitor" -> repo itu belum
+  didukung `--source`, scan APK saja. `source.gradle.app_module=null` = repo library: hanya
+  secret dan file kredensial yang dicek. Celah library Gradle belum dicek (`libraries.ran=false`). Temuan kode bersumber
   `dex-strings`, lokasinya "DEX (kode Kotlin/Java)": petakan ke kelas Kotlin/Java dengan mencari string
   atau API yang disebut di bukti, karena nama kelas di APK rilis sudah diacak R8.
 - **Cek repo dulu sebelum scan apa pun**: kalau folder kerja (atau induknya sampai root git) berisi
@@ -152,7 +158,8 @@ Jalankan scan langsung pada file IPA tanpa `--source`.
 
 Untuk IPA, exit `2` berarti input tidak valid atau scan gagal (misalnya memori atau disk habis).
 Dengan `--fail-under N`, exit `1` jika skor di bawah N, termasuk saat cakupan terbatas.
-Jika skor memenuhi ambang tetapi cakupan kode iOS terbatas, exit `3`.
+Jika skor memenuhi ambang tetapi cakupan kode iOS terbatas, exit `3`. App tanpa skor
+(`summary.unscored_reason` terisi) juga exit `3`.
 Laporan tetap tersedia untuk exit `1` dan `3`. Tanpa ambang, scan yang selesai menghasilkan
 exit `0` meskipun cakupan terbatas. Periksa `scan_meta.code_limited` dan alasan di laporan.
 
@@ -186,10 +193,11 @@ baca dan laporkan dengan cara yang sama (Langkah 3). Yang perlu kamu sampaikan j
 Kebocoran secret di repo bisa critical dan tidak terlihat dari APK, jadi setelah scan APK
 **selalu** cari repo app itu:
 1. User menyebut folder repo? Pakai itu.
-2. Kalau tidak, cek folder kerja dan folder induknya (sampai root git) untuk `pubspec.yaml`.
-   Cocokkan `applicationId` di `android/app/build.gradle(.kts)` dengan `target.package` di
-   JSON APK. Ambil nilainya saja, jangan mencetak baris gradle utuh (gradle bisa berisi password):
-   `grep -ohE "applicationId[[:space:]=]*[\"'][A-Za-z0-9_.]+[\"']" android/app/build.gradle*`.
+2. Kalau tidak, cek folder kerja dan folder induknya (sampai root git) untuk `pubspec.yaml`, atau untuk
+   app native `settings.gradle(.kts)`. Cocokkan `applicationId` di `android/app/build.gradle(.kts)` (Flutter)
+   atau di `build.gradle(.kts)` modul app (native) dengan `target.package` di JSON APK; paket APK boleh
+   berakhiran `applicationIdSuffix`. Ambil nilainya saja, jangan mencetak baris gradle utuh (gradle bisa
+   berisi password): `grep -ohE "applicationId(Suffix)?[[:space:]=]*[\"'][A-Za-z0-9_.]+[\"']" <file gradle>`.
    - Cocok: jalankan **perintah gabungan** (APK + `--source`) tanpa bertanya. Repo yang baru ketemu
      setelah scan APK (di luar folder kerja) memang perlu menjalankan ulang sebagai perintah gabungan.
    - Ketemu tapi beda / `applicationId` berupa variabel: tanya "Ini repo app tersebut?"

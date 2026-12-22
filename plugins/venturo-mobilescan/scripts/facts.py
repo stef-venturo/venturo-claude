@@ -12,6 +12,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import cross_platform
 import gitleaks_run
 from findings import host_only, looks_random, safe_scheme, safe_version
 
@@ -225,6 +226,7 @@ def apk_facts(apk_path: str) -> dict:
         "nsc": _active_nsc(a, _app_attr(app, "networkSecurityConfig")),
         "deeplinks": comps["deeplinks"],
         "is_flutter": any("libflutter.so" in n for n in a.get_files()),
+        "cross_platform": cross_platform.detect(a.get_files()),
         "libapp_too_large": _libapp_too_large(apk_path),
         "android_plugins": android_plugins(a.get_all_dex()),
         "security_libs": detect_security_libs(

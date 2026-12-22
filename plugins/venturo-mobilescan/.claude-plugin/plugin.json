@@ -1,6 +1,6 @@
 {
   "name": "venturo-mobilescan",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Scan keamanan statis dan deterministik (tanpa AI) untuk Android (APK) dan iOS (IPA), baik native maupun Flutter, dalam satu format laporan. Temuan OWASP MASVS/MSTG + skor dari manifest/Info.plist, config jaringan (NSC/ATS), entitlements, hardening Mach-O, secret, dan string kode Dart atau DEX Kotlin/Java (tanpa decompile), plus scan kebocoran secret di source dan riwayat git tanpa pernah membaca nilai secret. Hasil JSON dibaca Claude untuk diarahkan ke perbaikan di source.",
   "author": {
     "name": "Venturo",

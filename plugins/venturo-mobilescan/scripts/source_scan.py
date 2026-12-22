@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Scan kebocoran dari repo Flutter: riwayat git + file sekarang + file kredensial ter-commit.
+"""Scan kebocoran dari repo Flutter atau Android native (Gradle): riwayat git + file sekarang + file kredensial.
 
 Aturan keras: nilai secret TIDAK PERNAH keluar dari modul ini.
 - gitleaks hanya lewat gitleaks_run: nilai secret tak pernah keluar dari proses gitleaks (yang keluar
   hanya hash bergaram), dan dari hasilnya cuma field di SAFE_FIELDS yang diambil.
 - File kredensial hanya didaftar NAMANYA (git ls-files), isinya tidak pernah dibuka.
-- "Ikut ke APK" diputuskan dari path + daftar assets di pubspec.yaml, bukan dari isi file.
+- "Ikut ke APK" diputuskan dari path (+ daftar assets pubspec.yaml / modul Gradle), bukan dari isi file.
 """
 from __future__ import annotations
 
@@ -15,15 +15,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import gitleaks_run
-from findings import looks_random, safe_version
+from findings import looks_random
 
 SAFE_FIELDS = ("RuleID", "File", "StartLine", "Commit", "Date", "SecretHash")
 CRED_FILE_RX = re.compile(
     r"\.(jks|keystore|p12|pem|key)$|(^|/)key\.properties$|(^|/)google-services\.json$"
-    r"|(^|/)GoogleService-Info\.plist$|(^|/)\.env(\.[^/]*)?$", re.I)
+    r"|(^|/)GoogleService-Info\.plist$|(^|/)\.env(\.[^/]*)?$|(^|/)secrets\.properties$", re.I)
 TEMPLATE_RX = re.compile(r"\.(example|sample|template|dist)$", re.I)
 GITLEAKS_TIMEOUT = 300  # detik per mode; repo besar + riwayat panjang
 # Severity secret HANYA dari metadata aman (RuleID + path + ikut APK), nilai secret tak pernah dibaca.
@@ -101,50 +102,6 @@ def pubspec_assets(repo: Path) -> list[str]:
         if line.strip() and (item := _pubspec_step(st, len(line) - len(line.lstrip()), line.strip())):
             out.append(item)
     return out
-
-
-VERSION_NOTE = {
-    "sama": "APK dan repo versi yang sama.",
-    "repo_lebih_baru": "Repo sudah {ahead} commit di depan tag {tag} (versi APK): temuan 'APK saja' bisa sudah "
-                       "diperbaiki di repo, dan temuan 'source saja' bisa belum ada di APK yang dirilis.",
-    "repo_lebih_lama": "Repo {behind} commit di belakang tag {tag} (versi APK): perbarui checkout repo dulu.",
-    "bercabang": "Repo dan tag {tag} (versi APK) berbeda cabang ({ahead} maju, {behind} mundur): cek checkout repo.",
-    "versi_beda": "Versi pubspec ({pubspec}) beda dengan APK ({apk}) dan tak ada git tag versi APK. Bisa karena APK "
-                  "versi lain, atau versi diisi saat build (--build-name / CI). Pastikan sebelum memakai temuan gabungan.",
-    "tidak_diketahui": "Versi APK atau pubspec tidak terbaca, kecocokan versi tidak bisa dicek.",
-}
-
-
-def version_check(repo: Path, apk_version: str | None) -> dict:
-    """Apakah repo = versi APK? Git tag versi APK (kuat) lalu `version:` pubspec (lemah). Hanya baca git lokal."""
-    pub = repo / "pubspec.yaml"
-    m = re.search(r"^version:\s*([^\s#]+)", pub.read_text(errors="replace"), re.M) if pub.is_file() else None
-    pub_name = safe_version(m.group(1).strip("'\"").split("+")[0]) if m else None
-    out = {"apk": apk_version, "pubspec": pub_name, "tag": None, "ahead": None, "behind": None}
-    try:
-        tag, ahead, behind = _tag_distance(repo, apk_version)
-    except (OSError, subprocess.CalledProcessError):   # git tak ada / repo tanpa commit: jangan buang hasil scan
-        tag = ahead = behind = None
-    if tag:
-        status = ("sama" if not ahead and not behind else "repo_lebih_baru" if not behind
-                  else "repo_lebih_lama" if not ahead else "bercabang")
-        out.update(tag=tag, ahead=ahead, behind=behind)
-    elif apk_version and pub_name:
-        status = "sama" if apk_version == pub_name else "versi_beda"
-    else:
-        status = "tidak_diketahui"
-    return {**out, "status": status, "note": VERSION_NOTE[status].format(**{**out, "tag": tag})}
-
-
-def _tag_distance(repo: Path, apk_version: str | None) -> tuple[str | None, int | None, int | None]:
-    """Git tag versi APK (`1.2.0` / `v1.2.0`) + jumlah commit HEAD maju/mundur darinya."""
-    for cand in ((apk_version, f"v{apk_version}") if apk_version else ()):
-        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "-q", "--verify", f"refs/tags/{cand}"],
-                           capture_output=True, text=True)
-        if r.returncode == 0:
-            return (cand, int(_git(repo, "rev-list", "--count", f"{cand}..HEAD").strip()),
-                    int(_git(repo, "rev-list", "--count", f"HEAD..{cand}").strip()))
-    return None, None, None
 
 
 def ships_in_apk(path: str, assets: list[str], app_prefix: str = "") -> bool:
@@ -267,26 +224,26 @@ def scan_gaps(root: Path) -> dict:
     return {**({"submodules_skipped": subs} if subs else {}), **({"history_shallow": True} if shallow else {})}
 
 
-def _ignored_but_shipped(root: Path, assets: list[str], prefix: str) -> list[str]:
+def _ignored_but_shipped(root: Path, layout, prefix: str) -> list[str]:
     """File yang di-gitignore TAPI ikut ke build rilis (pola umum: `.env` untuk flutter_dotenv,
     folder `lib/secrets/`, config Firebase native). Tidak ter-commit bukan berarti aman: siapa pun
     yang membongkar APK bisa membacanya. Folder ignore hanya dibuka bila bisa memuat file yang ikut
     build (build/ dan .dart_tool/ tak disentuh)."""
-    roots = [*assets, "lib/", *NATIVE_SHIPPED]
+    roots = layout.ignored_roots()
     out = []
     for e in filter(None, _git(root, "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z").split("\0")):
         if not e.startswith(prefix):
             continue
         rel = e[len(prefix):]
         if not e.endswith("/"):
-            out += [e] if _ships(rel, assets, prefix) else []
+            out += [e] if layout.ships(rel) else []
             continue
         if not any(a.startswith(rel) or rel.startswith(a) for a in roots):
             continue
         for dp, _, names in os.walk(root / e):
             for n in names:
                 p = (Path(dp) / n).relative_to(root).as_posix()
-                out += [p] if _ships(p[len(prefix):], assets, prefix) else []
+                out += [p] if layout.ships(p[len(prefix):]) else []
     return out
 
 
@@ -295,17 +252,25 @@ NATIVE_SHIPPED = ("android/app/src/main/res/", "android/app/src/main/assets/", "
                   "android/app/src/main/java/", "android/app/google-services.json", "ios/Runner/")
 
 
-def _ships(rel_app: str, assets: list[str], prefix: str) -> bool:
-    """Ikut ke build rilis: Dart di lib/, asset pubspec, atau file native di NATIVE_SHIPPED."""
-    return ships_in_apk(prefix + rel_app, assets, prefix) or rel_app.startswith(NATIVE_SHIPPED)
+@dataclass(frozen=True)
+class FlutterLayout:
+    """Aturan ikut APK repo Flutter. Repo Gradle native memakai gradle_project.Project (method sama)."""
+    assets: tuple[str, ...]
+
+    def ships(self, rel_app: str) -> bool:
+        """Ikut ke build rilis: Dart di lib/, asset pubspec, atau file native di NATIVE_SHIPPED."""
+        return ships_in_apk(rel_app, list(self.assets)) or rel_app.startswith(NATIVE_SHIPPED)
+
+    def ignored_roots(self) -> list[str]:
+        return [*self.assets, "lib/", *NATIVE_SHIPPED]
 
 
-def _scan_tree(gitleaks: Path, root: Path, assets: list[str], prefix: str) -> list[dict]:
+def _scan_tree(gitleaks: Path, root: Path, layout, prefix: str) -> list[dict]:
     """Pindai file sekarang yang TIDAK di-ignore git (tracked + untracked baru), ditambah file yang
     di-ignore tapi ikut ke APK (ditandai `gitignored`).
     gitleaks dir tak paham .gitignore; tanpa ini build/.dart_tool (bisa GB-an) ikut dibaca lalu
     hasilnya cuma dibuang. Caranya: kebun symlink sementara berisi file yang relevan saja."""
-    ignored = set(_ignored_but_shipped(root, assets, prefix))
+    ignored = set(_ignored_but_shipped(root, layout, prefix))
     files = _git(root, "ls-files", "-co", "--exclude-standard", "-z").split("\0") + sorted(ignored)
     real_root = root.resolve()
     with tempfile.TemporaryDirectory() as farm:
@@ -427,9 +392,10 @@ def _scope_uncertain(paths: tuple[str, str], prefix: str, tops: set[str], now: s
     return top not in tops or (path not in now and top in APP_LAYOUT)
 
 
-def _add_gitleaks_notes(report: dict, root: Path) -> None:
+def _add_gitleaks_notes(report: dict, root: Path, native: bool = False) -> None:
     """Catatan di bagian gitleaks: yang tak dipindai, aturan atribut buta-diff, celah scan, file ignore repo."""
-    report["gitleaks"]["not_scanned"] = list(gitleaks_run.NOT_SCANNED_REPO)
+    report["gitleaks"]["not_scanned"] = list(gitleaks_run.NOT_SCANNED_REPO_NATIVE if native
+                                             else gitleaks_run.NOT_SCANNED_REPO)
     if blind := history_blind(root):
         report["gitleaks"]["history_blind"] = blind
     report["gitleaks"].update(scan_gaps(root))
@@ -437,30 +403,38 @@ def _add_gitleaks_notes(report: dict, root: Path) -> None:
         report["gitleaks"]["repo_ignore_file"] = gitleaks_run.IGNORE_FILE
 
 
-def _shipped(path: str, assets: list[str], prefix: str) -> bool:
-    """Ikut build rilis: lib/, asset pubspec, dan file native (res, kotlin, ios/Runner) - tracked maupun tidak."""
-    return path.startswith(prefix) and _ships(path[len(prefix):], assets, prefix)
+def _shipped(path: str, layout, prefix: str) -> bool:
+    """Ikut build rilis menurut layout (Flutter / Gradle), tracked maupun tidak. `path` relatif ke root git."""
+    return path.startswith(prefix) and layout.ships(path[len(prefix):])
 
 
-def _tag(fs: list[dict], assets: list[str], prefix: str) -> list[dict]:
+def _tag(fs: list[dict], layout, prefix: str) -> list[dict]:
     """Tandai ikut APK atau tidak + severity. Riwayat: path saat commit dan nama sekarang (`app_path`)."""
     out = []
     for f in fs:
         # path saat commit ATAU nama sekarang ikut build = pernah ikut APK; asal-usul tak pasti dianggap ikut
         # (arah aman: severity tak diremehkan)
-        ships = (any(_shipped(p, assets, prefix) for p in _paths(f, "File"))
+        ships = (any(_shipped(p, layout, prefix) for p in _paths(f, "File"))
                  or bool(f.get("gitignored")) or bool(f.get("scope_uncertain")))
         out.append({**f, "ships_in_apk": ships, **rate_secret(f.get("RuleID", ""), ships)})
     return out
 
 
-def scan(repo: Path, gitleaks: Path | None, use_gitleaks: bool = True) -> dict:
-    assets = pubspec_assets(repo)
+def _layout_info(layout) -> dict:
+    if isinstance(layout, FlutterLayout):
+        return {"pubspec_assets": list(layout.assets)}
+    return {"gradle": {"app_module": layout.app_module, "modules": layout.modules}}
+
+
+def scan(repo: Path, gitleaks: Path | None, use_gitleaks: bool = True, project=None) -> dict:
+    """`project` (gradle_project.Project) = repo Android native; None = repo Flutter (`repo` berisi pubspec)."""
+    layout = project or FlutterLayout(tuple(pubspec_assets(repo)))
+    repo = project.root if project else repo
     try:
         root = Path(_git(repo, "rev-parse", "--show-toplevel").strip())
     except (OSError, subprocess.CalledProcessError):
         # mis. source dari zip: konfigurasi & library (cli) tetap jalan, bagian git ditandai tak dijalankan
-        return {"repo": str(repo.resolve()), "app_dir": ".", "pubspec_assets": assets, "git": False,
+        return {"repo": str(repo.resolve()), "app_dir": ".", **_layout_info(layout), "git": False,
                 "credential_files": [], "gitleaks": {"ran": False, "reason": NO_GIT_REASON}}
     rel = repo.resolve().relative_to(root.resolve()).as_posix()
     prefix = "" if rel == "." else rel + "/"
@@ -469,21 +443,21 @@ def scan(repo: Path, gitleaks: Path | None, use_gitleaks: bool = True) -> dict:
     report = {
         "repo": str(root),
         "app_dir": prefix or ".",
-        "pubspec_assets": assets,
+        **_layout_info(layout),
         "credential_files": [{"path": p, "template": bool(TEMPLATE_RX.search(p)),
-                              "ships_in_apk": _shipped(p, assets, prefix)} for p in cred],
+                              "ships_in_apk": _shipped(p, layout, prefix)} for p in cred],
     }
     report["gitleaks"] = _gitleaks_state(gitleaks, use_gitleaks)
     if not report["gitleaks"]["ran"]:
         return _split_outside_app(report, prefix)
     try:
-        history, tree = _gitleaks(gitleaks, "git", root), _scan_tree(gitleaks, root, assets, prefix)
+        history, tree = _gitleaks(gitleaks, "git", root), _scan_tree(gitleaks, root, layout, prefix)
     except gitleaks_run.Unavailable as e:   # versi lama / garam gagal: tidak dicek, BUKAN 0 secret
         report["gitleaks"] = {"ran": False, "reason": str(e)}
         return _split_outside_app(report, prefix)
-    _add_gitleaks_notes(report, root)
-    report["history"] = _tag(_place_history(history, root, prefix, tracked), assets, prefix)
-    report["working_tree"] = _tag(tree, assets, prefix)
+    _add_gitleaks_notes(report, root, native=project is not None)
+    report["history"] = _tag(_place_history(history, root, prefix, tracked), layout, prefix)
+    report["working_tree"] = _tag(tree, layout, prefix)
     return _split_outside_app(report, prefix)
 
 
@@ -582,19 +556,6 @@ def _check_gitattributes(repo: Path) -> list[str]:
     return blind
 
 
-def _check_version(repo: Path) -> None:
-    g = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-    (repo / "pubspec.yaml").write_text((repo / "pubspec.yaml").read_text() + "version: 1.2.0+5\n")
-    assert version_check(repo, "1.2.0")["status"] == "sama" and version_check(repo, "1.3.0")["status"] == "versi_beda"
-    assert version_check(Path(tempfile.mkdtemp()), "1.2.0")["status"] == "tidak_diketahui", "bukan repo git -> tak crash"
-    subprocess.run(["git", "-C", str(repo), "tag", "v1.2.0"], check=True)
-    (repo / "x.txt").write_text("x")
-    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(repo), *g, "commit", "-qm", "y"], check=True)
-    vc = version_check(repo, "1.2.0")
-    assert (vc["status"], vc["tag"], vc["ahead"]) == ("repo_lebih_baru", "v1.2.0", 1), vc
-
-
 def _check_no_leak(rep: dict, fake: str, fake2: str, rnd: str) -> None:
     assert not any(f["File"] == "link.env" for f in rep["working_tree"]), "symlink ke luar repo ikut dipindai"
     dumped = json.dumps(rep)
@@ -661,7 +622,8 @@ def _selfcheck(gitleaks: Path | None) -> None:
             assert "working_tree" not in rep and "history" not in rep, "versi lama: tidak dicek, bukan 0 secret"
             print("source_scan selfcheck OK (gitleaks terlalu lama: secret ditandai tidak dicek)")
             return
-        _check_version(repo)
+        import version_match
+        version_match._check_version(repo)
         _check_no_leak(rep, fake, fake2, rnd)
         _check_working_tree(rep)
         _check_ignored_dirs(rep)
@@ -748,16 +710,16 @@ def _check_moved_rules() -> None:
     assert _parse_renames(tokens) == {"Resources/foo.dart": "lib/foo.dart", "docs/a.md": "docs/b.md"}
     out_of_app = {"File": "mobile/lib/k.dart", "app_path": "server/k.dart", "RuleID": "aws-access-token"}
     assert not _outside(out_of_app, "File", "mobile/"), "pernah di app: tetap temuan app"
-    assert _tag([out_of_app], [], "mobile/")[0]["ships_in_apk"], "pernah ikut APK: severity tak turun"
+    assert _tag([out_of_app], FlutterLayout(()), "mobile/")[0]["ships_in_apk"], "pernah ikut APK: severity tak turun"
     flat = {"File": "lib/k.dart", "app_path": "tool/k.dart", "RuleID": "aws-access-token"}
-    assert _tag([flat], [], "")[0]["severity"] == "critical", "dipindah keluar lib/: tetap critical"
+    assert _tag([flat], FlutterLayout(()), "")[0]["severity"] == "critical", "dipindah keluar lib/: tetap critical"
     now = {"lib/tool.py", "server/app.js", "mobile/lib/main.dart"}
     tops = {p.split("/", 1)[0] for p in now}
     assert _scope_uncertain(("lib/keys.dart",) * 2, "mobile/", tops, now), "lib/ root dipakai lagi: tetap tak pasti"
     assert not _scope_uncertain(("server/old.js",) * 2, "mobile/", tops, now), "file server yang dihapus: di luar app"
     assert _scope_uncertain(("app/lib/k.dart",) * 2, "mobile/", tops, now), "folder lama hilang: tak pasti"
     unsure = {"File": "app/lib/k.dart", "scope_uncertain": True, "RuleID": "aws-access-token"}
-    assert not _outside(unsure, "File", "mobile/") and _tag([unsure], [], "mobile/")[0]["ships_in_apk"]
+    assert not _outside(unsure, "File", "mobile/") and _tag([unsure], FlutterLayout(()), "mobile/")[0]["ships_in_apk"]
 
 
 def _selfcheck_moved_app(gitleaks: Path | None) -> None:

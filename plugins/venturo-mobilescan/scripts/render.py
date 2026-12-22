@@ -387,6 +387,18 @@ NOTICE_LIBAPP_ABSENT = ('<div class="notice"><b>Kode Dart tidak terbaca.</b>'
                         'server backend, dan obfuscation belum dinilai. Pindai APK build rilis.</div>')
 
 
+def _cross_platform_notice(t, summary):
+    """App lintas platform: sebut framework dan alasan tanpa skor (FEI-143)."""
+    if not t.get("cross_platform"):
+        return ""
+    return (f'<div class="notice strong"><b>Tanpa skor: app {esc(" + ".join(t["cross_platform"]))}.</b>'
+            f'{esc(_sentence(summary.get("unscored_reason") or ""))}</div>')
+
+
+def _sentence(text):
+    return text[:1].upper() + text[1:] + ("." if text and not text.endswith(".") else "")
+
+
 def _platform_notice(t, tool_list, legacy_native=False):
     """Jelaskan laporan lama tanpa skor atau kode aplikasi yang tidak terbaca."""
     if t.get("platform") == "ios":
@@ -442,7 +454,7 @@ def _notices(data, t, artifact, tool_list):
     # Laporan lama belum menyimpan alasan saat target native tidak diberi skor.
     unscored = summary.get("score") is None if ios else summary.get("in_scope") is False
     legacy_native = unscored and not t.get("flutter") and not summary.get("unscored_reason")
-    notice = _platform_notice(t, tool_list, legacy_native)
+    notice = _cross_platform_notice(t, summary) + _platform_notice(t, tool_list, legacy_native)
     if ios:
         notice += _ios_code_notice(scan_meta)
     notice += _secret_notice(scan_meta, ios) + _must_check_notice(data, artifact)
@@ -574,6 +586,13 @@ def _check_android_native(data) -> None:
     old = render({**data, "target": tgt, "summary": {**data["summary"], "in_scope": False, "score": None}})
     assert "Di luar cakupan" in old and "Dipindai dengan versi lama" in old, "JSON native lama: tanpa skor, banner jujur"
     assert "Kode Kotlin/Java tidak terbaca" not in old, "JSON lama bukan berarti DEX gagal dibaca"
+    rn = render({**data, "target": {**tgt, "cross_platform": ["React Native"]},
+                 "scan": {**data["scan"], "static_tools": ["androguard", "dex-strings"]},
+                 "summary": {**data["summary"], "in_scope": False, "score": None,
+                             "unscored_reason": "app dibuat dengan React Native: logika <b>JS</b>"}})
+    assert "Tanpa skor: app React Native.</b>App dibuat dengan React Native: logika &lt;b&gt;JS&lt;/b&gt;." in rn, \
+        "banner lintas platform: framework + alasan, di-escape"
+    assert "versi lama" not in rn and "/100" not in rn.split("</header>")[0], "lintas platform bukan JSON lama"
 
 
 def render(data):
