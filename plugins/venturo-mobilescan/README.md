@@ -117,7 +117,8 @@ dibagikan ke tester atau klien; celah di alat build diberi keterangan bahwa yang
 
 Gaya lama `buildSrc` (`implementation(Deps.retrofit)` dengan konstanta `const val` di `buildSrc`), dependensi yang
 ditulis di beberapa baris, dan `"group:nama:" + versi` ikut dibaca. Baris dependensi yang bentuknya tidak dikenali
-tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek".
+tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek". Lokasi temuan menunjuk ke file tempat
+versi ditulis (`buildSrc`, `gradle.properties`, version catalog, atau build file).
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:
 daftar jalur dari APK tidak bisa diandalkan, dan laporan yang beredar tidak boleh jadi

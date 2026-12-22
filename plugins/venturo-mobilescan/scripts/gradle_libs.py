@@ -17,7 +17,7 @@ Baris dependensi yang bentuknya tidak dikenali tidak dibuang diam-diam: masuk da
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import gradle_project
@@ -102,18 +102,26 @@ def config_scope(config: str) -> str | None:
     return "dev" if _is_dev_config(config) else "apk"
 
 
-def properties(root: Path, module_dir: Path | None = None) -> dict[str, str]:
-    """Nilai sederhana yang bisa dirujuk build file: gradle.properties, lalu `val/def x = "..."`, `ext.x = "..."`,
-    `extra["x"] = "..."` di build file root dan modul (modul menimpa root). Bukan evaluasi Gradle."""
-    out: dict[str, str] = {}
+def property_sources(root: Path, module_dir: Path | None = None) -> dict[str, tuple[str, str]]:
+    """nama -> (nilai, file relatif root tempat nilai ditulis). gradle.properties, lalu `val/def x = "..."`,
+    `ext.x = "..."`, `extra["x"] = "..."` di build file root dan modul (modul menimpa root). Bukan evaluasi Gradle."""
+    out: dict[str, tuple[str, str]] = {}
     for d in dict.fromkeys(x for x in (root, module_dir) if x is not None):
+        rel_props = (d / PROPERTIES).relative_to(root).as_posix()
         for line in _read(d / PROPERTIES).splitlines():
             k, sep, v = line.partition("=")
             if sep and not k.lstrip().startswith(("#", "!")):
-                out[k.strip()] = v.strip()
+                out[k.strip()] = (v.strip(), rel_props)
         bf = gradle_project._build_file(d)
-        out.update(_build_file_values(strip_comments(_read(bf)) if bf else ""))
+        if bf:
+            rel = bf.relative_to(root).as_posix()
+            out.update({k: (v, rel) for k, v in _build_file_values(strip_comments(_read(bf))).items()})
     return out
+
+
+def properties(root: Path, module_dir: Path | None = None) -> dict[str, str]:
+    """Nilai dari `property_sources` saja (dipakai membaca applicationId variabel)."""
+    return {k: v for k, (v, _) in property_sources(root, module_dir).items()}
 
 
 def _build_file_values(text: str) -> dict[str, str]:
@@ -275,7 +283,27 @@ def _dependency_stmt(stmt: str, in_buildscript: bool) -> tuple[str, str, str] | 
     return config, scope, rest
 
 
-def _module_deps(text: str, rel: str, props: dict, libs: dict, bundles: dict) -> tuple[list[Dep], dict[str, str]]:
+@dataclass(frozen=True)
+class BuildFile:
+    rel: str                                        # path build file relatif root Gradle
+    props: dict                                     # nama -> nilai (gradle.properties, val/ext, konstanta buildSrc)
+    origins: dict = field(default_factory=dict)     # nama -> file tempat nilainya ditulis
+
+
+def _rest_deps(config: str, scope: str, rest: str, bf: BuildFile) -> list[Dep]:
+    """Dependensi Maven dari sisa pernyataan. Lokasi = file tempat nama yang dirujuk ditulis (versi di buildSrc /
+    gradle.properties diubah di sana); tidak dikenali = satu entri "tidak dicek"."""
+    if rest.startswith(_NOT_MAVEN):   # modul / file lokal; string Maven sesudahnya tetap dibaca
+        return [Dep(c, v, scope, bf.rel, w) for c, v, w in
+                (_string_coord(x, rest, bf.props) for x in _STRING_COORD.finditer(rest))]
+    found = _literals(rest, bf.props)
+    if not found:
+        return [_unreadable(config, rest, scope, bf.rel)]
+    where = _origin(rest, bf.origins) or bf.rel
+    return [Dep(coord, version, scope, where, why) for coord, version, why in found]
+
+
+def _module_deps(text: str, bf: BuildFile, libs: dict, bundles: dict) -> tuple[list[Dep], dict[str, str]]:
     """(dependensi literal + baris tak dikenali, alias catalog -> scope) dari satu build file."""
     deps, used = [], {}
     text = join_open_parens(strip_comments(text))
@@ -290,13 +318,7 @@ def _module_deps(text: str, rel: str, props: dict, libs: dict, bundles: dict) ->
             for a in (bundles.get(name[len("bundles."):], []) if name.startswith("bundles.") else [name]):
                 used[a] = max(scope, used.get(a, scope), key=SCOPE_RANK.__getitem__)
             continue
-        if rest.startswith(_NOT_MAVEN):   # modul / file lokal; string Maven sesudahnya tetap dibaca
-            deps += [Dep(c, v, scope, rel, w) for c, v, w in
-                     (_string_coord(x, rest, props) for x in _STRING_COORD.finditer(rest))]
-            continue
-        found = _literals(rest, props)
-        deps += ([Dep(coord, version, scope, rel, why) for coord, version, why in found] if found
-                 else [_unreadable(config, rest, scope, rel)])
+        deps += _rest_deps(config, scope, rest, bf)
     return deps, used
 
 
@@ -340,19 +362,31 @@ def _expand(key: str, value: str, consts: dict[str, str]) -> str:
     return re.sub(r"\$\{([\w.]+)\}|\$(\w+)", one, value)
 
 
-def buildsrc_constants(root: Path) -> dict[str, str]:
-    """Konstanta string di buildSrc (gaya lama `implementation(Deps.retrofit)`). Nama ganda bernilai beda dibuang."""
+def buildsrc_constants(root: Path) -> dict[str, tuple[str, str]]:
+    """Konstanta string di buildSrc (gaya lama `implementation(Deps.retrofit)`) -> (nilai, file). Nama ganda
+    bernilai beda dibuang."""
     base = root / BUILDSRC
     if not base.is_dir():
         return {}
     values: dict[str, set] = {}
+    where: dict[str, str] = {}
     for p in sorted(base.rglob("*.kt")):
         if "build" in p.relative_to(base).parts[:-1]:
             continue
         for k, v in _object_vals(strip_comments(_read(p))):
             values.setdefault(k, set()).add(v)
+            where.setdefault(k, p.relative_to(root).as_posix())
     consts = {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
-    return {k: _expand(k, v, consts) for k, v in consts.items()}
+    return {k: (_expand(k, v, consts), where[k]) for k, v in consts.items()}
+
+
+def _origin(rest: str, origins: dict[str, str]) -> str | None:
+    """File tempat nama yang dirujuk baris ini ditulis (`Deps.x`, `${Versions.x}`, `$okhttpVersion`): di situ
+    versi diubah saat perbaikan. None = tidak merujuk nama yang diketahui."""
+    for name in re.findall(r"[A-Za-z_][\w.]*", rest):
+        if (hit := _lookup(name, origins)) is not None:
+            return hit
+    return None
 
 
 def _convention_used(root: Path) -> dict[str, str]:
@@ -423,8 +457,10 @@ def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
         bf = gradle_project._build_file(d)
         if not bf:
             continue
-        props = {**consts, **properties(root, d)}
-        found, aliases = _module_deps(_read(bf), bf.relative_to(root).as_posix(), props, libs, bundles)
+        sources = {**consts, **property_sources(root, d)}
+        build = BuildFile(bf.relative_to(root).as_posix(), {k: v for k, (v, _) in sources.items()},
+                          {k: f for k, (_, f) in sources.items()})
+        found, aliases = _module_deps(_read(bf), build, libs, bundles)
         deps += found
         for a, s in aliases.items():
             used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
@@ -474,6 +510,13 @@ def _check_scopes() -> None:
     assert _lock_scope("releaseRuntimeClasspath,debugRuntimeClasspath") == "apk"
     assert _lock_scope("debugRuntimeClasspath,debugUnitTestRuntimeClasspath") == "dev"
     assert _lock_scope("kapt,lintClassPath") == "build"
+    # nama konfigurasi dari gradle.lockfile asli (Gradle 9.6, AGP 8): hanya releaseRuntimeClasspath = ikut APK rilis
+    for configs, scope in (("debugCompileClasspath,releaseCompileClasspath,releaseRuntimeClasspath", "apk"),
+                           ("debugAndroidTestRuntimeClasspath,debugUnitTestRuntimeClasspath", "dev"),
+                           ("androidLintTool,kotlin-extension,kotlinCompilerClasspath", "build"),
+                           ("kotlinCompilerPluginClasspathRelease,releaseLintChecksClasspath", "build"),
+                           ("unified-test-platform-gradle-work-action", "build"), ("releaseCompileClasspath", "build")):
+        assert _lock_scope(configs) == scope, (configs, _lock_scope(configs))
 
 
 CATALOG_FIXTURE = """[versions]
@@ -561,7 +604,7 @@ def _check_notations() -> None:
             'implementation("a:seven:7")\n/* komentar */\n'
             'implementation("a:eight:${v}") { exclude(group = "x") }\n'
             'implementation(libs.nine.asProvider())\n')
-    deps, used = _module_deps(text, "app/build.gradle.kts", {"v": "8"}, {}, {})
+    deps, used = _module_deps(text, BuildFile("app/build.gradle.kts", {"v": "8"}), {}, {})
     assert [(d.coord.split(":")[1], d.version) for d in deps] == [
         ("one", "1"), ("two", "2"), ("three", "3"), ("four", "4"), ("five", "5"), ("six", "6"), ("seven", "7"),
         ("eight", "8")], deps
@@ -569,7 +612,7 @@ def _check_notations() -> None:
     assert _build_file_values('val a = "1"\nflavor { val a = "2" }\nval b = "3"') == {"b": "3"}, "nilai ganda dibuang"
     for hostile in ("\n" * HOSTILE_SIZE + "x", "implementation(libs.a" + " " * HOSTILE_SIZE + "x"):
         start = time.monotonic()
-        _module_deps(hostile, "b", {}, {}, {})
+        _module_deps(hostile, BuildFile("b", {}), {}, {})
         assert time.monotonic() - start < 1, "regex tidak boleh kuadratik pada input tak tepercaya"
 
 
@@ -626,7 +669,7 @@ def _check_buildsrc_scoping() -> None:
     assert "A.f.v" not in consts and "A.v" in consts, "val lokal di fun bukan konstanta objek"
     deps, _ = _module_deps('implementation(files("a.aar"), "g:n:1")\nadd("implementation", "g:m:2")\n'
                            'implementation(gradleKotlinDsl())\nimplementation(getKey("AKIA_RAHASIA"))\n',
-                           "b", {}, {}, {})
+                           BuildFile("b", {}), {}, {})
     got = [(d.coord, d.version, d.why) for d in deps]
     assert got[:2] == [("g:n", "1", None), ("g:m", "2", None)], got
     unread = got[-1]
@@ -649,6 +692,9 @@ def _check_legacy() -> None:
         want = {("retrofit", "2.9.0", "apk"), ("okhttp", "4.9.0", "apk"), ("leakcanary-android", "2.12", "dev"),
                 ("gson", "2.8.5", "apk"), ("rxjava", "2.2.0", "apk")}
         assert got == want, got ^ want
+        loc = {d.coord.split(":")[1]: d.location for d in res["deps"]}
+        assert loc["retrofit"] == loc["okhttp"] == "buildSrc/src/main/kotlin/Deps.kt", loc
+        assert loc["gson"] == loc["rxjava"] == "app/build.gradle", "versi di build file itu sendiri"
         unc = {d.coord: d.why for d in res["uncertain"]}
         assert unc.get("io.reactivex.rxjava2:rxandroid") == "versi dari ekspresi", unc
         assert unc.get("org.jetbrains.kotlin:kotlin-stdlib") == "versi mengikuti plugin Kotlin", unc
@@ -681,7 +727,7 @@ dependencies {
 
 def _check_not_dependency() -> None:
     """Blok / properti bernama mirip konfigurasi bukan baris dependensi; kutip bersarang tak menyambung file."""
-    deps, used = _module_deps(NOT_DEPENDENCY, "app/build.gradle.kts", {}, {}, {})
+    deps, used = _module_deps(NOT_DEPENDENCY, BuildFile("app/build.gradle.kts", {}), {}, {})
     assert deps == [] and used == {"androidx.core.ktx": "apk", "androidx.ui": "apk"}, (deps, used)
 
 
