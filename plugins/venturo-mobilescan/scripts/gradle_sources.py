@@ -9,6 +9,7 @@ Path dari repo tak tepercaya: hanya file di dalam root repo yang dibaca; yang ta
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -60,7 +61,8 @@ def applied_scripts(root: Path, module_dir: Path, text: str) -> tuple[list[Path]
     for m in matches[:MAX_APPLY_REFS]:
         raw = m.group(2)
         path = _PROJECT_VARS.sub(str(module_dir), _ROOT_VARS.sub(str(root), raw))
-        target = Path(path) if Path(path).is_absolute() else (root if m.group(1) else module_dir) / path
+        target = Path(os.path.normpath(Path(path) if Path(path).is_absolute()
+                                       else (root if m.group(1) else module_dir) / path))   # `a/../x` -> `x`
         ok = ("://" not in raw and "$" not in path and target.suffix in SCRIPT_SUFFIXES
               and _inside(root, target) and target.is_file())
         if ok:

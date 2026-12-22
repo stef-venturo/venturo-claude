@@ -457,6 +457,31 @@ def _check_pr42_review() -> None:
     assert res["coverage"] == "lockfile" and not res["uncertain"], "lockfile: versi tertulis dan BOM tidak ikut"
 
 
+def _check_pr42_review2() -> None:
+    """Review kedua PR #42: alat build tetap dicantumkan walau ada lockfile, script apply from diproses per modul,
+    projectDir dinamis (children.each) dilaporkan."""
+    res = _collect_files({
+        "settings.gradle": "include ':a', ':b'\nrootProject.children.each { it.projectDir = new File(rootDir, it.name) }\n",
+        "build.gradle": "buildscript { dependencies { classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0' } }\n",
+        "build-logic/convention/build.gradle.kts": 'dependencies { compileOnly("com.android.tools.build:gradle:8.0.0") }\n',
+        "common.gradle": "configurations.all { resolutionStrategy { force 'com.squareup.okhttp3:okhttp:4.12.0' } }\n"
+                         "dependencies { implementation 'org.jsoup:jsoup:1.15.1' }\n",
+        "a/build.gradle": APP + "apply from: \"$rootDir/common.gradle\"\n",
+        "a/gradle.lockfile": "org.jsoup:jsoup:1.15.3=releaseRuntimeClasspath\n",
+        "b/build.gradle": LIB + "apply from: \"$rootDir/common.gradle\"\n"
+                          "dependencies { implementation 'com.squareup.okhttp3:okhttp:3.0.0' }\n"})
+    got = {(d.coord, d.version) for d in res["deps"]}
+    assert res["coverage"] == "lockfile", res["coverage"]
+    assert {("org.jetbrains.kotlin:kotlin-gradle-plugin", "2.3.0"), ("com.android.tools.build:gradle", "8.0.0")} <= got, \
+        f"alat build di luar lockfile tetap dicantumkan: {got}"
+    assert ("org.jsoup:jsoup", "1.15.1") in got and ("org.jsoup:jsoup", "1.15.3") in got, \
+        "script yang di-apply modul berlockfile tetap diproses untuk modul lain tanpa lockfile"
+    okhttp = {v for c, v in got if c == "com.squareup.okhttp3:okhttp"}
+    assert okhttp == {"4.12.0"}, f"force di script berlaku juga di modul b: {okhttp}"
+    assert all(".." not in d.location for d in res["deps"]), "lokasi tanpa a/../"
+    assert any("children.each" in d.coord for d in res["uncertain"]), "projectDir dinamis dilaporkan"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
@@ -467,6 +492,7 @@ def _selfcheck() -> None:
     _check_audit_round3()
     _check_audit_round4()
     _check_pr42_review()
+    _check_pr42_review2()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")

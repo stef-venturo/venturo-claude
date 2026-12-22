@@ -113,6 +113,8 @@ def gradle_root(start: Path, stop: Path | None = None) -> Path | None:
 
 # `project(':core').projectDir = file('modules/core')` / `File(rootDir, "x")` / `file("$rootDir/x")` di settings
 _PROJECT_DIR = re.compile(r"""\bproject\s*+\(\s*+["'](:?[\w\-.:]{1,200})["']\s*+\)\s*+\.\s*+projectDir\s*+=\s*+([^\n;]*)""")
+_ANY_PROJECT_DIR = re.compile(r"\bprojectDir\s*+=(?!=)")
+DYNAMIC_PROJECT_DIR = "(projectDir diatur dinamis di settings, mis. children.each)"
 _DIR_BASE = re.compile(r"""\$\{?(?:rootDir|settingsDir|rootProject\.projectDir)\}?/""")
 
 
@@ -136,6 +138,7 @@ def custom_module_dirs(root: Path) -> tuple[dict[str, Path], list[str]]:
     for s in SETTINGS_FILES:
         p = root / s
         text = strip_comments(p.read_text(errors="replace")) if p.is_file() and inside(root, p) else ""
+        literal = [(m.start(), m.end()) for m in _PROJECT_DIR.finditer(text)]
         for path, rhs in _PROJECT_DIR.findall(text):
             key = path if path.startswith(":") else f":{path}"
             d = _project_dir(root, rhs)
@@ -143,7 +146,10 @@ def custom_module_dirs(root: Path) -> tuple[dict[str, Path], list[str]]:
                 unresolved.append(key)
             else:
                 found[key] = d
-    return found, unresolved
+        # `children.each { it.projectDir = ... }` dan bentuk dinamis lain: modulnya tidak bisa ditentukan
+        if any(not any(a <= m.start() < b for a, b in literal) for m in _ANY_PROJECT_DIR.finditer(text)):
+            unresolved.append(DYNAMIC_PROJECT_DIR)
+    return found, list(dict.fromkeys(unresolved))
 
 
 def _module_kind_at(root: Path, d: Path, aliases: dict[str, str]) -> str | None:

@@ -125,9 +125,10 @@ script yang di-apply tetapi tidak bisa dibaca (URL, di luar repo), dan file buil
 repo atau lebih dari 2 MB. Versi `resolutionStrategy { force '...' }` menggantikan versi yang ditulis hanya di modul
 tempat force itu ditulis (force di `allprojects { }` / `subprojects { }` build file root berlaku untuk semua modul);
 versi yang diubah lewat `eachDependency { useVersion(...) }` tidak terbaca tanpa menjalankan Gradle. Modul yang
-foldernya diatur `projectDir` di settings ikut dibaca; yang foldernya tidak terbaca (variabel, di luar repo) dicantumkan
-"tidak dicek". Modul yang punya `gradle.lockfile` memakai versi dari lockfile saja; bila lockfile modul app ada,
-versi yang ditulis di version catalog dan library BOM tidak dicantumkan lagi karena versi sebenarnya ada di lockfile. Lokasi temuan menunjuk ke file tempat
+foldernya diatur `projectDir` di settings ikut dibaca; yang foldernya tidak terbaca (variabel, di luar repo, atau
+diatur dinamis seperti `children.each`) dicantumkan "tidak dicek". Modul yang punya `gradle.lockfile` memakai versi
+dari lockfile; library yang tidak tercatat di lockfile (mis. alat build di buildscript, buildSrc, build-logic) tetap
+dicantumkan dengan versi yang ditulis. Script `apply from` yang dipakai beberapa modul dibaca untuk tiap modul. Lokasi temuan menunjuk ke file tempat
 versi ditulis (`buildSrc`, `gradle.properties`, version catalog, atau build file).
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:

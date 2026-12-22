@@ -640,12 +640,19 @@ class Scan:
     consts: dict
     root_scripts: list
     global_forced: list
-    locked: frozenset
+    locked: frozenset        # folder modul yang punya gradle.lockfile terbaca
+    lock_coords: frozenset   # group:name yang tercatat di lockfile mana pun
+
+    def keep_when_locked(self, d: Dep) -> bool:
+        """Lockfile menggantikan versi tertulis untuk library yang tercatat di lockfile. Yang tidak tercatat (alat
+        build: buildscript, buildSrc, build-logic) dan entri "tidak dicek" tetap dicantumkan."""
+        return _not_read(d) or d.coord not in self.lock_coords
 
 
-def _module_files(scan: Scan, d: Path, parsed: set) -> tuple[list[Dep], dict[str, str]]:
-    """(dependensi modul `d` dari build file + script-nya, alias catalog yang dipakai). Force di modul ini hanya
-    berlaku untuk modul ini. Modul berlockfile: library diambil dari lockfile, jadi yang tertulis dilewati."""
+def _module_files(scan: Scan, d: Path) -> tuple[list[Dep], dict[str, str]]:
+    """(dependensi modul `d` dari build file + script-nya, alias catalog yang dipakai). Script yang di-apply
+    beberapa modul diproses untuk tiap modul (force di dalamnya berlaku di masing-masing). Force di modul ini hanya
+    berlaku untuk modul ini. Modul berlockfile: versi dari lockfile, yang tertulis dilewati kecuali alat build."""
     bf = gradle_project._build_file(d)
     if not bf:
         return [], {}
@@ -653,10 +660,7 @@ def _module_files(scan: Scan, d: Path, parsed: set) -> tuple[list[Dep], dict[str
     scripts, unreadable = gradle_sources.script_tree(root, bf)
     base = _sources(root, d, scan.consts, list(dict.fromkeys([*scan.root_scripts, *scripts])))
     deps, forced, used = [], [], {}
-    for f in (bf, *scripts):
-        if f in parsed:
-            continue
-        parsed.add(f)
+    for f in dict.fromkeys((bf, *scripts)):
         if (skipped := _skipped(f, root)):
             deps += skipped
             continue
@@ -665,10 +669,10 @@ def _module_files(scan: Scan, d: Path, parsed: set) -> tuple[list[Dep], dict[str
         local, _ = _forced(text, replace(base, rel=rel), is_root=d == root)
         deps, forced = deps + found, forced + local
         used.update({a: max(s, used.get(a, s), key=SCOPE_RANK.__getitem__) for a, s in aliases.items()})
-    if d in scan.locked:
-        return [], used
     deps += [Dep(f"apply from: {u}"[:MAX_SNIPPET], None, "unknown", bf.relative_to(root).as_posix(),
                  SCRIPT_UNREADABLE) for u in unreadable]
+    if d in scan.locked:
+        return [x for x in deps if scan.keep_when_locked(x)], used
     return _apply_forced(deps, forced + scan.global_forced), used
 
 
@@ -682,26 +686,32 @@ def _global_forced(root: Path, root_scripts: list[Path], consts: dict) -> list[D
     return out
 
 
-def _declared_deps(root: Path, dirs: list[Path], locked: frozenset, complete: bool) -> list[Dep]:
+def _not_read(d: Dep) -> bool:
+    """Entri "tidak dicek" (baris / file / script / modul tak terbaca): tetap dilaporkan walau ada lockfile.
+    Bukan termasuk versi dari BOM / variabel, yang versinya memang ada di lockfile."""
+    return bool(d.why) and d.why.endswith("tidak dicek")
+
+
+def _declared_deps(root: Path, dirs: list[Path], locked: list[Dep], locks: list[Path], complete: bool) -> list[Dep]:
     """Dependensi yang ditulis di build file dan script yang di-apply + version catalog (pemakaian dari build file /
-    build-logic). Yang tidak terbaca masuk sebagai tak pasti. Cakupan lockfile lengkap: catalog dan convention
-    plugin tidak dipakai lagi, karena versi sebenarnya (termasuk dari BOM) sudah ada di lockfile."""
+    build-logic). Yang tidak terbaca masuk sebagai tak pasti. Cakupan lockfile lengkap: versi dari catalog / BOM /
+    convention plugin diganti lockfile, kecuali alat build yang tidak tercatat di lockfile."""
     cat, consts = catalog(root), buildsrc_constants(root)
     root_bf = gradle_project._build_file(root)
     root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
-    scan = Scan(root, cat, consts, root_scripts, _global_forced(root, root_scripts, consts), locked)
-    deps, used = _convention_deps(root, cat, consts)
-    deps = [] if complete else list(cat.problems) + deps
-    parsed: set[Path] = set()
+    scan = Scan(root, cat, consts, root_scripts, _global_forced(root, root_scripts, consts), frozenset(p.parent for p in locks),
+                frozenset(d.coord for d in locked))
+    shared, used = _convention_deps(root, cat, consts)
+    modules: list[Dep] = []
     for d in dirs:
-        found, aliases = _module_files(scan, d, parsed)
-        deps += found
+        found, aliases = _module_files(scan, d)
+        modules += found
         used.update({a: max(s, used.get(a, s), key=SCOPE_RANK.__getitem__) for a, s in aliases.items()})
-    if complete:
-        return deps
-    catalog_deps = [Dep(coord, version, used.get(alias, "unknown"), rel, why)
-                    for alias, (coord, version, why, rel) in cat.libs.items()]
-    return deps + _apply_forced(catalog_deps, scan.global_forced)
+    shared += _apply_forced([Dep(coord, version, used.get(alias, "unknown"), rel, why)
+                             for alias, (coord, version, why, rel) in cat.libs.items()], scan.global_forced)
+    if complete:   # catalog / convention dipakai bersama: versi yang tercatat di lockfile app menggantikannya
+        shared = [x for x in shared if scan.keep_when_locked(x)]
+    return list(cat.problems) + modules + shared
 
 
 def _forced(text: str, bf: BuildFile, is_root: bool = False) -> tuple[list[Dep], list[Dep]]:
@@ -750,9 +760,9 @@ def collect(project: gradle_project.Project) -> dict:
     locked, locks = _locked_deps(root, dirs)
     need = [project.app_module] if project.app_module else list(project.modules)
     complete = bool(locks) and all(_module_dir(root, m) / LOCKFILE in locks for m in need)
-    declared = _declared_deps(root, dirs, frozenset(p.parent for p in locks), complete)
-    unresolved = [Dep(f"modul {m}", None, "unknown", "settings.gradle", MODULE_DIR_UNREADABLE)
-                  for m in gradle_project.custom_module_dirs(root)[1]]
+    declared = _declared_deps(root, dirs, locked, locks, complete)
+    unresolved = [Dep(m if m == gradle_project.DYNAMIC_PROJECT_DIR else f"modul {m}", None, "unknown",
+                      "settings.gradle", MODULE_DIR_UNREADABLE) for m in gradle_project.custom_module_dirs(root)[1]]
     exact, uncertain = _split_exact(_merge(declared + locked + unresolved))
     return {"coverage": "lockfile" if complete else "direct",
             "lockfiles": [p.relative_to(root).as_posix() for p in locks], "deps": exact, "uncertain": uncertain}
