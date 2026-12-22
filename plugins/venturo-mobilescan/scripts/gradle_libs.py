@@ -25,6 +25,7 @@ import tomllib
 
 import gradle_project
 import gradle_sources
+from gradle_buildsrc import _expand, buildsrc_constants
 import maven_version
 
 SCOPE_RANK = {"apk": 3, "unknown": 2, "dev": 1, "build": 0}
@@ -39,8 +40,8 @@ CATALOG_UNREADABLE = "file TOML rusak, library di dalamnya tidak dicek"
 CATALOG_ENTRY_UNREADABLE = "entri version catalog tidak dikenali, library ini tidak dicek"
 SCRIPT_UNREADABLE = "script yang di-apply tidak terbaca, library di dalamnya tidak dicek"
 FILE_SKIPPED = "file tidak dibaca ({}), library di dalamnya tidak dicek"
+MODULE_DIR_UNREADABLE = "folder modul (projectDir di settings) tidak terbaca, library di dalamnya tidak dicek"
 MAX_SNIPPET = 80   # potongan baris dependensi tak dikenali yang tampil di laporan
-BUILDSRC = "buildSrc"
 # bukan dependensi Maven (modul sendiri, file lokal, API Gradle)
 _NOT_MAVEN = ("project(", "projects.", "rootProject.project(", "files(", "fileTree(", "gradleApi(", "localGroovy(",
               "gradleTestKit(", "gradleKotlinDsl(")
@@ -60,7 +61,6 @@ _DEP_STMT = re.compile(r"""^[ \t]*+(?:["'](?P<quoted>\w+)["'](?=\()|(?P<bare>\w+
 _STRING = gradle_project._STRING
 # pemisah pernyataan di luar string; string utuh dipertahankan (isi `${x}` tidak terpotong)
 _STATEMENT = re.compile(rf"""(?:{_STRING}|[^;{{}}\n"'])+""")
-_BLOCK_SPLIT = re.compile(rf"({_STRING})|([{{}};])")
 _STRING_COORD = re.compile(rf"""["']{_COORD}(?::(?P<version>[^"'@:]*))?(?::[^"'@]*)?(?:@\w+)?["']""")
 _MAP_VERSION_VAR = re.compile(r"""^\s*+,\s*+version\s*+[:=]\s*+([A-Za-z_][\w.]*+)\s*+(?:[),]|$)""")   # version: v
 _MAP_COORD = re.compile(r"""group\s*[:=]\s*["']([\w.\-]+)["']\s*,\s*name\s*[:=]\s*["']([\w.\-]+)["']"""
@@ -80,8 +80,6 @@ _EXPR_TAIL = re.compile(r"^\s*+(?:\+|\.[A-Za-z_])")   # string diikuti `+ ...` /
 _CONCAT_VAR = re.compile(r"^\s*+\+\s*+([A-Za-z_][\w.]*+)(?![\w.(])\s*+(?:[),]|$)")   # `+ nama` lalu selesai
 EXPRESSION = "versi dari ekspresi"
 DYNAMIC_CONFIG = "<konfigurasi dinamis>"
-MAX_VALUE_LEN = 256    # nilai hasil `$x` lebih panjang = bukan versi / koordinat wajar, tidak diekspansi
-MAX_OBJECT_DEPTH = 8   # `object` bersarang di buildSrc
 MAX_BUNDLE = 200       # isi satu bundle catalog; lebih = tidak wajar, rujukannya muncul sebagai tak dikenali
 _FORCE = re.compile(r"""^[ \t]*+(?:resolutionStrategy\.)?force[ \t]*+\(?[ \t]*+(["'].*)$""")   # force 'g:n:v'
 FORCED = "versi dipaksa resolutionStrategy.force"
@@ -89,6 +87,9 @@ MAX_JOIN = 10   # satu dependensi tak wajar ditulis lebih dari ini
 # nilai literal harus menutup pernyataan: `"4.0" + suffix` = ekspresi, tidak dibaca (bukan "4.0")
 _VALUE_END = r"""(?=[ \t]*(?:[\n;}]|$))"""
 _DEPENDENCIES_BLOCK = re.compile(rf"""(?P<string>{_STRING})|(?P<deps>\bdependencies[ \t\n]*+(?:\([ \t\n]*+\)[ \t\n]*+)?\{{)"""
+                                 r"""|(?P<brace>[{}])""")
+# force di blok ini (build file root) berlaku untuk semua modul; di tempat lain hanya untuk modul file itu
+_ALL_PROJECTS_BLOCK = re.compile(rf"""(?P<string>{_STRING})|(?P<deps>\b(?:allprojects|subprojects)[ \t\n]*+\{{)"""
                                  r"""|(?P<brace>[{}])""")
 _DEPENDENCIES_CALL = re.compile(r"^[ \t]*+(?:project\.)?dependencies\.")   # dependencies.add(..) di luar blok
 _NOT_CONFIG = frozenset({"id", "alias", "version", "because", "namespace", "group", "name", "classpath", "println",
@@ -477,8 +478,13 @@ def _catalog_keys(rest: str, cat: Catalog) -> list[str] | None:
 def dependency_spans(text: str) -> list[tuple[int, int]]:
     """Rentang isi setiap blok `dependencies { ... }` (bersarang ikut). Hanya di sini baris dibaca sebagai
     dependensi: `storePassword "a:b:c"` atau `renderscriptTargetApi 18` di blok lain bukan library."""
+    return _block_spans(text, _DEPENDENCIES_BLOCK)
+
+
+def _block_spans(text: str, pattern: re.Pattern) -> list[tuple[int, int]]:
+    """Rentang isi blok yang dibuka oleh grup `deps` di `pattern` (kurung kurawal di dalam string dilewati)."""
     spans, stack = [], []
-    for m in _DEPENDENCIES_BLOCK.finditer(text):
+    for m in pattern.finditer(text):
         if m.group("deps"):
             stack.append((True, m.end()))
         elif m.group("brace") == "{":
@@ -532,67 +538,6 @@ def _module_deps(text: str, bf: BuildFile, cat: Catalog) -> tuple[list[Dep], dic
             continue
         deps += _rest_deps(config, scope, rest, bf)
     return deps, used
-
-
-def _one_statement_per_line(text: str) -> str:
-    """`{`, `}`, `;` di luar string jadi batas baris: `object V { const val a = "1" }` terbaca seperti multi-baris."""
-    return _BLOCK_SPLIT.sub(lambda m: m.group(1) or {"{": "{\n", "}": "\n}", ";": "\n"}[m.group(2)], text)
-
-
-def _object_vals(text: str) -> list[tuple[str, str]]:
-    """`val x = "..."` di file Kotlin buildSrc -> ("Objek.Dalam.x", nilai) menurut `object` yang membungkusnya.
-    Hanya anggota langsung objek (atau tingkat atas): `val` lokal di dalam `fun` bukan konstanta."""
-    pairs, stack, depth = [], [], 0
-    for line in _one_statement_per_line(text).splitlines():
-        bare = re.sub(_STRING, '""', line)
-        val = re.match(r"""\s*(?:(?:private|internal|public)\s+)?(?:const\s+)?val\s+(\w+)\s*(?::\s*String\s*)?="""
-                       r"""\s*"([^"\n]*)"\s*$""", line)
-        if val and depth == (stack[-1][1] + 1 if stack else 0):
-            pairs.append((".".join([s for s, _ in stack] + [val.group(1)]), val.group(2)))
-        obj = re.search(r"\bobject\s+(\w+)", bare)
-        opens = bare.count("{")
-        if obj and opens and len(stack) < MAX_OBJECT_DEPTH:
-            stack.append((obj.group(1), depth))
-        depth += opens - bare.count("}")
-        while stack and depth <= stack[-1][1]:
-            stack.pop()
-    return pairs
-
-
-def _expand(key: str, value: str, consts: dict[str, str]) -> str:
-    """`${Versions.x}` / `$x` di dalam konstanta, dicari seperti aturan Kotlin: dari objek terdalam yang
-    membungkusnya, naik ke induk, terakhir tingkat atas (bukan nama global dulu)."""
-    scopes = key.split(".")[:-1]
-
-    def one(m: re.Match) -> str:
-        ref = m.group(1) or m.group(2)
-        for i in range(len(scopes), -1, -1):
-            hit = consts.get(".".join([*scopes[:i], ref]))
-            if hit is not None:
-                return hit if len(hit) <= MAX_VALUE_LEN else m.group(0)
-        return m.group(0)
-    if len(value) > MAX_VALUE_LEN or value.count("$") > MAX_VALUE_LEN // 2:   # bukan versi: hindari ledakan memori
-        return value
-    out = re.sub(r"\$\{([\w.]+)\}|\$(\w+)", one, value)
-    return out if len(out) <= MAX_VALUE_LEN else value
-
-
-def buildsrc_constants(root: Path) -> dict[str, tuple[str, str]]:
-    """Konstanta string di buildSrc (gaya lama `implementation(Deps.retrofit)`) -> (nilai, file). Nama ganda
-    bernilai beda dibuang."""
-    base = root / BUILDSRC
-    if not base.is_dir():
-        return {}
-    values: dict[str, set] = {}
-    where: dict[str, str] = {}
-    for p in sorted(base.rglob("*.kt")):
-        if "build" in p.relative_to(base).parts[:-1]:
-            continue
-        for k, v in _object_vals(strip_comments(_read(p, root))):
-            values.setdefault(k, set()).add(v)
-            where.setdefault(k, p.relative_to(root).as_posix())
-    consts = {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
-    return {k: (_expand(k, v, consts), where[k]) for k, v in consts.items()}
 
 
 def _origin(rest: str, origins: dict[str, str]) -> str | None:
@@ -686,61 +631,103 @@ def _sources(root: Path, d: Path, consts: dict, scripts: list[Path]) -> BuildFil
     return BuildFile("", {k: v for k, (v, _) in sources.items()}, {k: f for k, (_, f) in sources.items()})
 
 
-def _declared_deps(root: Path, dirs: list[Path]) -> list[Dep]:
-    """Dependensi yang ditulis di build file dan script yang di-apply (literal) + version catalog (pemakaian dari
-    build file / build-logic). Yang tidak terbaca (catalog rusak, script di luar repo) masuk sebagai tak pasti."""
-    cat = catalog(root)
-    consts = buildsrc_constants(root)
-    deps, used = _convention_deps(root, cat, consts)
-    deps = list(cat.problems) + deps
-    root_bf = gradle_project._build_file(root)
-    root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
-    parsed: set[Path] = set()
-    for d in dirs:
-        bf = gradle_project._build_file(d)
-        if not bf:
+@dataclass(frozen=True)
+class Scan:
+    """Konteks baca satu repo: catalog, konstanta buildSrc, script yang di-apply root, force untuk semua modul,
+    dan modul yang memakai gradle.lockfile (versinya diambil dari lockfile saja)."""
+    root: Path
+    cat: Catalog
+    consts: dict
+    root_scripts: list
+    global_forced: list
+    locked: frozenset
+
+
+def _module_files(scan: Scan, d: Path, parsed: set) -> tuple[list[Dep], dict[str, str]]:
+    """(dependensi modul `d` dari build file + script-nya, alias catalog yang dipakai). Force di modul ini hanya
+    berlaku untuk modul ini. Modul berlockfile: library diambil dari lockfile, jadi yang tertulis dilewati."""
+    bf = gradle_project._build_file(d)
+    if not bf:
+        return [], {}
+    root = scan.root
+    scripts, unreadable = gradle_sources.script_tree(root, bf)
+    base = _sources(root, d, scan.consts, list(dict.fromkeys([*scan.root_scripts, *scripts])))
+    deps, forced, used = [], [], {}
+    for f in (bf, *scripts):
+        if f in parsed:
             continue
-        scripts, unreadable = gradle_sources.script_tree(root, bf)
-        base = _sources(root, d, consts, list(dict.fromkeys([*root_scripts, *scripts])))
-        for f in (bf, *scripts):
-            if f in parsed:
-                continue
-            parsed.add(f)
-            if (skipped := _skipped(f, root)):
-                deps += skipped
-                continue
-            rel, text = f.relative_to(root).as_posix(), _read(f, root)
-            found, aliases = _module_deps(text, replace(base, rel=rel), cat)
-            deps += found + _forced(text, replace(base, rel=rel))
-            for a, s in aliases.items():
-                used[a] = max(s, used.get(a, s), key=SCOPE_RANK.__getitem__)
-        rel_bf = bf.relative_to(root).as_posix()
-        deps += [Dep(f"apply from: {u}"[:MAX_SNIPPET], None, "unknown", rel_bf, SCRIPT_UNREADABLE) for u in unreadable]
-    return _apply_forced(deps + [Dep(coord, version, used.get(alias, "unknown"), rel, why)
-                                 for alias, (coord, version, why, rel) in cat.libs.items()])
+        parsed.add(f)
+        if (skipped := _skipped(f, root)):
+            deps += skipped
+            continue
+        rel, text = f.relative_to(root).as_posix(), _read(f, root)
+        found, aliases = _module_deps(text, replace(base, rel=rel), scan.cat)
+        local, _ = _forced(text, replace(base, rel=rel), is_root=d == root)
+        deps, forced = deps + found, forced + local
+        used.update({a: max(s, used.get(a, s), key=SCOPE_RANK.__getitem__) for a, s in aliases.items()})
+    if d in scan.locked:
+        return [], used
+    deps += [Dep(f"apply from: {u}"[:MAX_SNIPPET], None, "unknown", bf.relative_to(root).as_posix(),
+                 SCRIPT_UNREADABLE) for u in unreadable]
+    return _apply_forced(deps, forced + scan.global_forced), used
 
 
-def _forced(text: str, bf: BuildFile) -> list[Dep]:
-    """`resolutionStrategy { force 'g:n:v' }` (di mana pun di build file): versi yang benar-benar dipakai Gradle
-    untuk library itu. Ditandai `why=FORCED` sementara, diterapkan di `_apply_forced`."""
+def _global_forced(root: Path, root_scripts: list[Path], consts: dict) -> list[Dep]:
+    """Force di `allprojects { }` / `subprojects { }` build file root (dan script yang di-apply root)."""
+    root_bf = gradle_project._build_file(root)
     out = []
-    for stmt in _STATEMENT.findall(join_open_parens(strip_comments(text))):
-        if (m := _FORCE.match(stmt)):
-            out += [Dep(c, v, "unknown", bf.rel, FORCED) for c, v, w in
-                    (_string_coord(x, m.group(1), bf.props) for x in _STRING_COORD.finditer(m.group(1))) if not w]
+    for f in ([root_bf] if root_bf else []) + root_scripts:
+        base = _sources(root, root, consts, root_scripts)
+        out += _forced(_read(f, root), replace(base, rel=f.relative_to(root).as_posix()), is_root=True)[1]
     return out
 
 
-def _apply_forced(deps: list[Dep]) -> list[Dep]:
-    """Versi `force` menggantikan versi yang ditulis untuk library yang sama (lokasi menunjuk ke `force`).
-    Library yang hanya di-force (mungkin library turunan) tetap dicek dengan scope tak diketahui."""
-    forced = {d.coord: d for d in deps if d.why == FORCED}
-    if not forced:
+def _declared_deps(root: Path, dirs: list[Path], locked: frozenset, complete: bool) -> list[Dep]:
+    """Dependensi yang ditulis di build file dan script yang di-apply + version catalog (pemakaian dari build file /
+    build-logic). Yang tidak terbaca masuk sebagai tak pasti. Cakupan lockfile lengkap: catalog dan convention
+    plugin tidak dipakai lagi, karena versi sebenarnya (termasuk dari BOM) sudah ada di lockfile."""
+    cat, consts = catalog(root), buildsrc_constants(root)
+    root_bf = gradle_project._build_file(root)
+    root_scripts = gradle_sources.script_tree(root, root_bf)[0] if root_bf else []
+    scan = Scan(root, cat, consts, root_scripts, _global_forced(root, root_scripts, consts), locked)
+    deps, used = _convention_deps(root, cat, consts)
+    deps = [] if complete else list(cat.problems) + deps
+    parsed: set[Path] = set()
+    for d in dirs:
+        found, aliases = _module_files(scan, d, parsed)
+        deps += found
+        used.update({a: max(s, used.get(a, s), key=SCOPE_RANK.__getitem__) for a, s in aliases.items()})
+    if complete:
         return deps
-    out = [replace(d, version=forced[d.coord].version, location=forced[d.coord].location)
-           if d.coord in forced and d.why is None else d for d in deps if d.why != FORCED]
+    catalog_deps = [Dep(coord, version, used.get(alias, "unknown"), rel, why)
+                    for alias, (coord, version, why, rel) in cat.libs.items()]
+    return deps + _apply_forced(catalog_deps, scan.global_forced)
+
+
+def _forced(text: str, bf: BuildFile, is_root: bool = False) -> tuple[list[Dep], list[Dep]]:
+    """`resolutionStrategy { force 'g:n:v' }`: (berlaku untuk modul file ini, berlaku untuk semua modul). Yang
+    semua modul hanya force di build file root di dalam `allprojects { }` / `subprojects { }`."""
+    text = join_open_parens(strip_comments(text))
+    spans = _block_spans(text, _ALL_PROJECTS_BLOCK) if is_root else []
+    starts = [a for a, _ in spans]
+    local, everywhere = [], []
+    for m in _STATEMENT.finditer(text):
+        if not (f := _FORCE.match(m.group(0))):
+            continue
+        found = [Dep(c, v, "unknown", bf.rel, FORCED) for c, v, w in
+                 (_string_coord(x, f.group(1), bf.props) for x in _STRING_COORD.finditer(f.group(1))) if not w]
+        (everywhere if _in_spans(m.start(), spans, starts) else local).extend(found)
+    return local, everywhere
+
+
+def _apply_forced(deps: list[Dep], forced: list[Dep]) -> list[Dep]:
+    """Versi `force` menggantikan versi yang ditulis untuk library yang sama di `deps` (lokasi menunjuk ke
+    `force`). Library yang hanya di-force (mungkin library turunan) tetap dicek dengan scope tak diketahui."""
+    by_coord = {d.coord: d for d in forced}
+    out = [replace(d, version=by_coord[d.coord].version, location=by_coord[d.coord].location)
+           if d.coord in by_coord and d.why is None else d for d in deps]
     declared = {d.coord for d in out}
-    return out + [replace(f, why=None) for c, f in forced.items() if c not in declared]
+    return out + [replace(f, why=None) for c, f in by_coord.items() if c not in declared]
 
 
 def _locked_deps(root: Path, dirs: list[Path]) -> tuple[list[Dep], list[Path]]:
@@ -763,7 +750,10 @@ def collect(project: gradle_project.Project) -> dict:
     locked, locks = _locked_deps(root, dirs)
     need = [project.app_module] if project.app_module else list(project.modules)
     complete = bool(locks) and all(_module_dir(root, m) / LOCKFILE in locks for m in need)
-    exact, uncertain = _split_exact(_merge(_declared_deps(root, dirs) + locked))
+    declared = _declared_deps(root, dirs, frozenset(p.parent for p in locks), complete)
+    unresolved = [Dep(f"modul {m}", None, "unknown", "settings.gradle", MODULE_DIR_UNREADABLE)
+                  for m in gradle_project.custom_module_dirs(root)[1]]
+    exact, uncertain = _split_exact(_merge(declared + locked + unresolved))
     return {"coverage": "lockfile" if complete else "direct",
             "lockfiles": [p.relative_to(root).as_posix() for p in locks], "deps": exact, "uncertain": uncertain}
 

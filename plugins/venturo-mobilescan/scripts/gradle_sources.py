@@ -89,7 +89,9 @@ def script_tree(root: Path, build_file: Path) -> tuple[list[Path], list[str]]:
 
 def project_modules(root: Path, dirs: list[Path]) -> list[Path]:
     """`dirs` + folder modul yang dirujuk `project(':x')` dari build file / script-nya, berantai (modul JVM yang
-    dipakai app ikut menyumbang library). Layout bawaan Gradle: `:a:b` = `<root>/a/b`."""
+    dipakai app ikut menyumbang library). Folder dari `projectDir` di settings dipakai; selain itu layout bawaan
+    Gradle: `:a:b` = `<root>/a/b`."""
+    custom = gradle_project.custom_module_dirs(root)[0]
     out = list(dict.fromkeys(dirs))
     i = 0
     while i < len(out):
@@ -100,7 +102,7 @@ def project_modules(root: Path, dirs: list[Path]) -> list[Path]:
         scripts, _ = script_tree(root, bf)
         for f in (bf, *scripts):
             refs = _module_refs(gradle_project.strip_comments(_read(f, root)))
-            out += [d for d in filter(None, (_module_path(root, list(r)) for r in refs)) if d not in out]
+            out += [d for d in filter(None, (_module_path(root, list(r), custom) for r in refs)) if d not in out]
     return out
 
 
@@ -111,8 +113,12 @@ def _module_refs(text: str) -> list[tuple[str, ...]]:
     return [r for r in dict.fromkeys(refs) if 0 < len(r) <= MAX_MODULE_PARTS]
 
 
-def _module_path(root: Path, parts: list[str]) -> Path | None:
+def _module_path(root: Path, parts: list[str], custom: dict[str, Path]) -> Path | None:
     """Folder modul dari bagian path. Accessor `projects.coreModel` = folder `core-model` (camelCase -> kebab)."""
+    kebab_parts = [re.sub(r"(?<=[a-z0-9])([A-Z])", lambda m: "-" + m.group(1).lower(), p) for p in parts]
+    for key in dict.fromkeys((":" + ":".join(parts), ":" + ":".join(kebab_parts))):
+        if key in custom:
+            return custom[key] if gradle_project._build_file(custom[key]) else None
     d = root
     for p in parts:
         kebab = re.sub(r"(?<=[a-z0-9])([A-Z])", lambda m: "-" + m.group(1).lower(), p)

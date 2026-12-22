@@ -122,8 +122,12 @@ catalog lain yang didaftarkan di settings, dan modul JVM yang dipakai app lewat 
 dibaca. Baris dependensi yang bentuknya tidak dikenali
 tidak dibuang diam-diam: dicantumkan di laporan sebagai "tidak dicek", begitu juga version catalog yang rusak dan
 script yang di-apply tetapi tidak bisa dibaca (URL, di luar repo), dan file build / lockfile yang menunjuk ke luar
-repo atau lebih dari 2 MB. Versi `resolutionStrategy { force '...' }` menggantikan versi yang ditulis; versi yang
-diubah lewat `eachDependency { useVersion(...) }` tidak terbaca tanpa menjalankan Gradle. Lokasi temuan menunjuk ke file tempat
+repo atau lebih dari 2 MB. Versi `resolutionStrategy { force '...' }` menggantikan versi yang ditulis hanya di modul
+tempat force itu ditulis (force di `allprojects { }` / `subprojects { }` build file root berlaku untuk semua modul);
+versi yang diubah lewat `eachDependency { useVersion(...) }` tidak terbaca tanpa menjalankan Gradle. Modul yang
+foldernya diatur `projectDir` di settings ikut dibaca; yang foldernya tidak terbaca (variabel, di luar repo) dicantumkan
+"tidak dicek". Modul yang punya `gradle.lockfile` memakai versi dari lockfile saja; bila lockfile modul app ada,
+versi yang ditulis di version catalog dan library BOM tidak dicantumkan lagi karena versi sebenarnya ada di lockfile. Lokasi temuan menunjuk ke file tempat
 versi ditulis (`buildSrc`, `gradle.properties`, version catalog, atau build file).
 
 Laporan tidak memuat daftar jalur API, cukup host backend dan jumlah jalurnya:

@@ -111,6 +111,41 @@ def gradle_root(start: Path, stop: Path | None = None) -> Path | None:
     return None
 
 
+# `project(':core').projectDir = file('modules/core')` / `File(rootDir, "x")` / `file("$rootDir/x")` di settings
+_PROJECT_DIR = re.compile(r"""\bproject\s*+\(\s*+["'](:?[\w\-.:]{1,200})["']\s*+\)\s*+\.\s*+projectDir\s*+=\s*+([^\n;]*)""")
+_DIR_BASE = re.compile(r"""\$\{?(?:rootDir|settingsDir|rootProject\.projectDir)\}?/""")
+
+
+def _project_dir(root: Path, rhs: str) -> Path | None:
+    """Folder dari sisi kanan `projectDir = ...`. Hanya path literal (boleh diawali rootDir / settingsDir) di dalam
+    repo; selain itu None (dilaporkan, bukan ditebak)."""
+    lit = re.search(r"""["']([^"'\n]+)["']""", rhs)
+    if not lit or re.search(r"\+|\.\s*(?:resolve|toPath)", rhs):
+        return None
+    path = _DIR_BASE.sub("", lit.group(1))
+    if "$" in path:
+        return None
+    d = (root / path) if not Path(path).is_absolute() else Path(path)
+    return d if inside(root, d) and d.is_dir() else None
+
+
+def custom_module_dirs(root: Path) -> tuple[dict[str, Path], list[str]]:
+    """Modul yang foldernya diatur di settings (`projectDir`): (path Gradle `:a:b` -> folder, path yang foldernya
+    tidak bisa dibaca: variabel, di luar repo, atau tidak ada)."""
+    found, unresolved = {}, []
+    for s in SETTINGS_FILES:
+        p = root / s
+        text = strip_comments(p.read_text(errors="replace")) if p.is_file() and inside(root, p) else ""
+        for path, rhs in _PROJECT_DIR.findall(text):
+            key = path if path.startswith(":") else f":{path}"
+            d = _project_dir(root, rhs)
+            if d is None:
+                unresolved.append(key)
+            else:
+                found[key] = d
+    return found, unresolved
+
+
 def _module_kind_at(root: Path, d: Path, aliases: dict[str, str]) -> str | None:
     """Jenis modul folder `d`; build file yang menunjuk ke luar repo (symlink) tidak dibaca."""
     bf = _build_file(d)
@@ -131,6 +166,16 @@ def modules(root: Path) -> dict[str, str]:
         # root hanya dihitung bila modul app (project satu modul); plugin lain di root bukan modul Android
         if kind and (depth or kind == "app"):
             out[d.relative_to(root).as_posix()] = kind
+    return {**_custom_modules(root, aliases), **out}
+
+
+def _custom_modules(root: Path, aliases: dict[str, str]) -> dict[str, str]:
+    """Modul Android yang foldernya diatur `projectDir` di settings (bisa lebih dalam dari MAX_DEPTH)."""
+    out = {}
+    for d in custom_module_dirs(root)[0].values():
+        rel = d.resolve().relative_to(root.resolve()).as_posix()
+        if (kind := _module_kind_at(root, d, aliases)) and rel != ROOT_MODULE:
+            out[rel] = kind
     return out
 
 

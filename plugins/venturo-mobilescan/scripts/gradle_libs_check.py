@@ -4,7 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import gradle_project
-from gradle_libs import (LOCKFILE, UNREADABLE, BuildFile, Catalog, _build_file_values, _expand, _lock_scope, _module_deps, _object_vals,
+from gradle_buildsrc import _expand, _object_vals
+from gradle_libs import (LOCKFILE, UNREADABLE, BuildFile, Catalog, _build_file_values, _lock_scope, _module_deps,
                          collect, config_scope)
 
 
@@ -415,6 +416,47 @@ def _check_audit_round4() -> None:
     assert time.monotonic() - start < 2, "object bersarang dalam"
 
 
+LIB = "apply plugin: 'com.android.library'\n"
+
+
+def _collect_files(files: dict[str, str]) -> dict:
+    import shutil
+    r = _repo(files)
+    try:
+        return collect(gradle_project.detect(r))
+    finally:
+        shutil.rmtree(r)
+
+
+def _check_pr42_review() -> None:
+    """Review PR #42: force per modul, projectDir khusus di settings, lockfile menggantikan versi tertulis."""
+    okhttp = "com.squareup.okhttp3:okhttp"
+    app_old = APP + f"dependencies {{ implementation '{okhttp}:3.0.0' }}\n"
+    force = f"configurations.all {{ resolutionStrategy {{ force '{okhttp}:4.12.0' }} }}\n"
+    res = _collect_files({"settings.gradle": "include ':app', ':lib'\n", "app/build.gradle": app_old,
+                          "lib/build.gradle": LIB + force})
+    got = {(d.version, d.location) for d in res["deps"] if d.coord == okhttp}
+    assert ("3.0.0", "app/build.gradle") in got, f"force di modul lain tidak boleh menutupi celah app: {got}"
+    res = _collect_files({"settings.gradle": "include ':app', ':lib'\n", "build.gradle": f"allprojects {{ {force} }}\n",
+                          "app/build.gradle": app_old, "lib/build.gradle": LIB})
+    assert {d.version for d in res["deps"] if d.coord == okhttp} == {"4.12.0"}, "force di allprojects root berlaku"
+    res = _collect_files({"settings.gradle": "include ':app', ':core', ':x'\n"
+                                             "project(':core').projectDir = file('modules/deep/nested/core')\n"
+                                             "project(':x').projectDir = file(someVar)\n",
+                          "app/build.gradle": APP + "dependencies { implementation project(':core') }\n",
+                          "modules/deep/nested/core/build.gradle": LIB + "dependencies { api 'org.jsoup:jsoup:1.15.1' }\n"})
+    assert ("org.jsoup:jsoup", "1.15.1") in {(d.coord, d.version) for d in res["deps"]}, "projectDir khusus dibaca"
+    assert any(d.coord == "modul :x" for d in res["uncertain"]), "projectDir tak terbaca dilaporkan"
+    res = _collect_files({"settings.gradle": "include ':app'\n",
+                          "gradle/libs.versions.toml": '[libraries]\nui = { module = "androidx.compose.ui:ui" }\n',
+                          "app/build.gradle": APP + "dependencies { implementation 'org.jsoup:jsoup:1.15.1'\n"
+                                              " implementation libs.ui }\n",
+                          "app/gradle.lockfile": "org.jsoup:jsoup:1.15.3=releaseRuntimeClasspath\n"
+                                                 "androidx.compose.ui:ui:1.6.0=releaseRuntimeClasspath\n"})
+    assert {(d.coord, d.version) for d in res["deps"]} == {("org.jsoup:jsoup", "1.15.3"), ("androidx.compose.ui:ui", "1.6.0")}
+    assert res["coverage"] == "lockfile" and not res["uncertain"], "lockfile: versi tertulis dan BOM tidak ikut"
+
+
 def _selfcheck() -> None:
     _check_scopes()
     _check_not_dependency()
@@ -424,6 +466,7 @@ def _selfcheck() -> None:
     _check_audit_round2()
     _check_audit_round3()
     _check_audit_round4()
+    _check_pr42_review()
     _check_buildsrc_scoping()
     _check_collect()
     print("gradle_libs selfcheck OK")
