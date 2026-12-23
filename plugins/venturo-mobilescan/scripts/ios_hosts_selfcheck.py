@@ -67,11 +67,13 @@ def _check_ip_hosts(ipa: Path, scan: ScanFixture) -> None:
 
 
 def _check_routes(ipa: Path, scan: ScanFixture) -> None:
+    auth_paths = ("/signin", "/token", "/authenticate", "/loginUser", "/login_with_otp",
+                  "/auth-token", "/api/login.php")
     for flutter in (False, True):
-        for path in ("/signin", "/token", "/author", "/authors", "/api/author", "/login-banner.png"):
+        for path in (*auth_paths, "/author", "/authors", "/api/author", "/login-banner.png"):
             out, report, page = scan(ipa, "https://github-login.fixture.dev" + path, flutter)
             assert report["endpoints"]["hosts"] == ["github-login.fixture.dev"]
-            assert (report["context"]["level"] == "high") == (path in ("/signin", "/token")), path
+            assert (report["context"]["level"] == "high") == (path in auth_paths), path
             assert "github-login.fixture.dev" + path not in out + page
         urls = "https://m.facebook.com/{tenant:id}/auth/login\0https://api.mixpanel.com/{id:123}/signin"
         _, report, _ = scan(ipa, urls, flutter)
@@ -125,3 +127,10 @@ def _check_route_boundaries(ipa: Path, scan: ScanFixture) -> None:
     assert any(f["rule_id"] == "NET-CLEARTEXT-URL" and f["evidence"] == "app.fixture.dev"
                for f in report["findings"])
     assert "redirect_uri" not in out + page and "/callback" not in out + page
+
+    base = "http://api.fixture.dev"
+    for suffix in (r"\n", r'\"}', '`', "|", "^"):
+        url = base + suffix
+        _, report, _ = scan(ipa, url, True)
+        assert any(f["rule_id"] == "NET-CLEARTEXT-URL" and f["evidence"] == "api.fixture.dev"
+                   for f in report["findings"])

@@ -20,18 +20,27 @@ _SDK_DOMAINS = (
     "gradle.org", "openssl.org", "zlib.net", "rfc-editor.org", "w3schools.com", "ibm.com",
 )
 _MAX_DOMAIN_LENGTH = 253
-_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.I | re.ASCII)
+_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})", re.I | re.ASCII)
 _PLACEHOLDER = re.compile(r"\{[a-z0-9_.-]+\}")
 # Consume the entire URL, including templates, before looking for standalone Dart routes.
-_URL = re.compile(r"""https?://(?:[^\s"'<>\x00{}]+|\{[^{}\r\n]*\})+""", re.I | re.ASCII)
+_URL = re.compile(r"""https?://(?:[^\s"'<>|^`\\\x00{}]+|\{[^{}\r\n]*\})+""", re.I | re.ASCII)
 _SEPARATOR = re.compile(r",(?=https?://)", re.I | re.ASCII)
-_RELATIVE = re.compile(r"""(?:^|[\s"'(,])(/(?!/)[^\s"'<>\x00]+)""")
-_AUTH = re.compile(r"/(?:login|auth|oauth2?|signin|token|session|register|password|account)(?=/|$)", re.I)
+_RELATIVE = re.compile(r"""(?:^|[\s"'(,])(/(?!/)[^\s"'<>|^`\\\x00]+)""")
+_AUTH_WORDS = r"login|auth(?:enticate)?|oauth2?|signin|token|session|register|password|account"
+_AUTH = re.compile(
+    r"/(?![^/]+\.(?i:png|jpe?g|gif|svg|webp|ico|css|js|html?)(?=/|$))"
+    rf"(?i:{_AUTH_WORDS})(?:[A-Z][A-Za-z0-9]*|[-_][a-zA-Z0-9_-]+|\.(?i:php|aspx?|jsp))?(?=/|$)"
+)
 _API = re.compile(r"/(?:api|v[0-9]+|users?)(?=/|$)", re.I)
 
 
 def valid_domain(host: str) -> bool:
     return len(host) <= _MAX_DOMAIN_LENGTH and bool(_DOMAIN.fullmatch(host))
+
+
+def valid_http_host(host: str) -> bool:
+    # Keep service names seen in shipped bundles, such as api_dev.toko.id.
+    return valid_domain(host.replace("_", "a"))
 
 
 def _normalize_host(host: str) -> str:
@@ -41,9 +50,9 @@ def _normalize_host(host: str) -> str:
         if "%" in host or target.is_loopback or target.is_unspecified:
             return ""
         return str(address)
-    if not valid_domain(_PLACEHOLDER.sub("x", host)) or _is_placeholder_host(host):
+    if not valid_http_host(_PLACEHOLDER.sub("x", host)) or _is_placeholder_host(host):
         return ""
-    if "}" in host and not valid_domain(host.rpartition("}")[2].partition(".")[2]):
+    if "}" in host and not valid_http_host(host.rpartition("}")[2].partition(".")[2]):
         return ""
     return host
 
@@ -121,7 +130,7 @@ def network_facts(lines: list[str], *, relative: bool = False) -> dict:
             signal = _AUTH.search(path) or _API.search(path)
             if signal:
                 paths.add(path)
-                segments.add(signal.group().lower())
+                segments.add(signal.group())
     return {"hosts": sorted(hosts)[:MAX_HOSTS], "endpoints": sorted(paths),
             "endpoint_count": len(paths), "route_segments": sorted(segments)}
 

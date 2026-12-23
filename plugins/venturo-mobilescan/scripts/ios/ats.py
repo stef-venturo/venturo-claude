@@ -1,18 +1,20 @@
 """Validate the ATS fields consumed by the IPA checks without echoing plist values."""
 from __future__ import annotations
 
+import re
 from base64 import b64decode
 from binascii import Error
 from ipaddress import ip_address, ip_network
 
 from .common import ATS_SCOPED_KEYS, ScanSummary
-from .network import valid_domain
+from .network import valid_domain, valid_http_host
 
 _SHA256_BYTES = 32
 _SHA256_BASE64_LENGTH = 44
 _EXCEPTION_FLAGS = ("NSIncludesSubdomains", "NSExceptionAllowsInsecureHTTPLoads",
                     "NSTemporaryExceptionAllowsInsecureHTTPLoads", "NSExceptionRequiresForwardSecrecy",
                     "NSRequiresCertificateTransparency")
+_LOCAL_HOST = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?", re.I | re.ASCII)
 _PIN_KEYS = ("NSPinnedCAIdentities", "NSPinnedLeafIdentities")
 
 
@@ -45,7 +47,10 @@ def _valid_flags(config: dict, invalid: set[str], key: str) -> dict:
 
 
 def _domain_key(host: str, key: str) -> str:
-    if valid_domain(host.removesuffix(".")):
+    validator = valid_http_host if key == "NSExceptionDomains" else valid_domain
+    if validator(host.removesuffix(".")):
+        return host.lower()
+    if key == "NSExceptionDomains" and _LOCAL_HOST.fullmatch(host):
         return host.lower()
     if key != "NSExceptionDomains" or "%" in host:
         return ""

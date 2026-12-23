@@ -29,6 +29,7 @@ def check_ios_controls(report, render) -> None:
     _check_dart_controls(summary, report, render)
     _check_ats(report, render)
     _check_ip_exceptions(report)
+    _check_ats_service_name(report)
     _check_swift_dependencies()
 
 
@@ -98,13 +99,31 @@ def _check_ip_exceptions(report) -> None:
     assert exception["severity"] == "high" and exception["evidence"].endswith("192.0.2.1, 192.0.2.201, 2001:db8::1")
 
 
+def _check_ats_service_name(report) -> None:
+    from ios.common import load_patterns, scan_text_with_rules
+    from ios.info_plist import analyze
+
+    summary = ScanSummary(platform="ios", target_path="fixture.ipa")
+    host = "api_dev.toko.id"
+    names = (host, "localhost", "devserver", "toko.xn--p1ai")
+    ats = {"NSExceptionDomains": dict.fromkeys(names, {"NSExceptionAllowsInsecureHTTPLoads": True})}
+    analyze({"CFBundleIdentifier": "app.fixture", "NSAppTransportSecurity": ats}, summary)
+    summary.findings.extend(scan_text_with_rules(f"http://{host}", "App", load_patterns(), set()))
+    result = report(summary)
+    exception, = [item for item in result["findings"] if item["rule_id"] == "IOS-ATS-EXCEPTIONS"]
+    assert exception["severity"] == "high" and exception["evidence"].endswith(host)
+    assert not result["scan_meta"].get("plist_warnings")
+    assert all(name in exception["evidence"] for name in names)
+
+
 def _check_swift_dependencies() -> None:
     from ios.swift_dependencies import scan
 
     with TemporaryDirectory() as tmp, patch("ios.swift_dependencies.subprocess.run") as run:
         lock = Path(tmp) / "Package.resolved"
         assert not scan(lock)["ran"] and not run.called
-        lock.touch()
+        release = {"state": {"version": "1.0.0"}}
+        lock.write_text(json.dumps({"version": 2, "pins": [release]}))
         package = {"package": {"name": "fixture", "version": "1.0.0", "ecosystem": "SwiftURL"}}
         DB_UNAVAILABLE = 127
         for code in (0, 1, DB_UNAVAILABLE):
@@ -116,3 +135,26 @@ def _check_swift_dependencies() -> None:
             assert result["ran"] == (code != DB_UNAVAILABLE)
             if result["ran"]:
                 assert bool(result["matches"]) == (code == 1)
+
+        _check_swift_incomplete(lock, release, run)
+
+
+def _check_swift_incomplete(lock, release, run) -> None:
+    from ios.swift_dependencies import main
+
+    branch = {"state": {"branch": "main", "revision": "abcdef"}}
+    revision = {"state": {"revision": "abcdef"}}
+    results = {"results": [{"packages": [
+        {"package": {"name": "release", "version": "1.0.0", "ecosystem": "SwiftURL"},
+         "vulnerabilities": [{"id": "TEST-1"}]},
+        {"package": {"name": "branch", "version": "", "ecosystem": "SwiftURL"}},
+    ]}]}
+    run.return_value = CompletedProcess([], 1, stdout=json.dumps(results))
+    for pins, expected_matches in (([branch, revision], []), ([branch, release], ["TEST-1"])):
+        lock.write_text(json.dumps({"version": 1, "object": {"pins": pins}}))
+        with patch("sys.argv", ["swift_dependencies", str(lock)]), patch("builtins.print") as display:
+            assert main() == 2
+        result = json.loads(display.call_args.args[0])
+        assert not result["complete"] and result["unchecked_pins"] >= 1
+        assert result.get("packages", 0) == int(bool(expected_matches))
+        assert [item for match in result.get("matches", []) for item in match["advisories"]] == expected_matches

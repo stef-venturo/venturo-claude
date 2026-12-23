@@ -106,8 +106,11 @@ Swift/Objective-C, logika khusus setiap framework, perilaku runtime, atau sisi s
 - **SwiftPM (opsional, terpisah dari skor IPA)** — Jalankan
   `"$MOBILESCAN_PY" scripts/ios/swift_dependencies.py /path/Package.resolved`.
   Memerlukan OSV-Scanner v2 di PATH dan [database SwiftURL offline](https://google.github.io/osv-scanner/usage/offline-mode/)
-  yang sudah disiapkan. Tidak ada unduhan otomatis. JSON hanya mencakup paket SwiftURL
-  yang dikenali. Exit 0 berarti tidak ada kecocokan, 1 ada advisory, 2 pemeriksaan gagal.
+  yang sudah disiapkan. Tidak ada unduhan otomatis. Exit 0 berarti pemeriksaan lengkap
+  tanpa kecocokan, 1 berarti pemeriksaan lengkap dengan advisory, dan 2 berarti
+  pemeriksaan gagal atau cakupannya tidak lengkap. Pin branch atau revisi tanpa
+  versi rilis dicatat di `unchecked_pins`. Advisory yang berhasil ditemukan tetap
+  muncul di JSON jika cakupan tidak lengkap.
   CocoaPods dan dependensi yang tidak tercatat di lockfile tidak tercakup.
 - Untuk berkas `.env` di IPA, `rule_id` tetap `FLUTTER-ENV-FILE` pada Flutter dan
   menjadi `IOS-ENV-FILE` pada paket lain. Gunakan `id` untuk mencocokkan riwayat.
