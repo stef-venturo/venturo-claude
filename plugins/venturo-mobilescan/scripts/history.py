@@ -203,20 +203,50 @@ def _forget(prev: dict | None, ids: set[str]) -> dict | None:
             "seen": {k: v for k, v in (prev.get("seen") or {}).items() if k not in ids}}
 
 
+def _legacy_renames(prev: dict | None, legacy_ids: dict[str, str]) -> dict[str, str]:
+    """ID lama -> ID baru (`legacy_ids` = ID baru -> ID menurut rumus sebelum upgrade, diisi pemanggil),
+    untuk temuan lama yang tak dikenal dengan ID barunya."""
+    if not prev:
+        return {}
+    old = {f["id"] for f in prev["findings"]} | set(prev.get("seen") or {})
+    return {legacy: new for new, legacy in legacy_ids.items() if legacy in old and new not in old}
+
+
+def _mark_no_mark(e: dict) -> dict:
+    """Tandai temuan yang tak boleh dicek aman (`no_mark_ids`, diisi pemanggil); disimpan di riwayat."""
+    ids = set(e.get("no_mark_ids") or [])
+    return {**{k: v for k, v in e.items() if k != "no_mark_ids"},
+            "findings": [{**f, "no_mark": True} if f["id"] in ids else f for f in e["findings"]]}
+
+
+def _renamed(prev: dict | None, ren: dict[str, str]) -> dict | None:
+    """Riwayat dengan ID lama diganti ID baru: temuan yang sama tak tercatat beres + baru setelah upgrade.
+    dicek.json SENGAJA tidak ikut: ID lama tak membuktikan nilai mana yang dulu dicek (mis. semua key PEM
+    dulu ber-ID sama), jadi temuannya kembali "belum dicek" satu kali."""
+    if not prev or not ren:
+        return prev
+    seen = {"seen": {ren.get(k, k): v for k, v in prev["seen"].items()}} if prev.get("seen") else {}
+    return {**prev, "findings": [{**f, "id": ren.get(f["id"], f["id"])} for f in prev["findings"]], **seen}
+
+
 def record(e: dict) -> dict:
     """Simpan scan ini sebagai last.json (yang lama jadi prev.json), kembalikan perbandingannya.
     `seen` dibawa terus supaya temuan yang sudah beres tetap terlihat di checklist status.
     Gagal menulis tak boleh menggagalkan scan: laporan tetap jadi, perbandingan dikosongkan."""
     d = history_dir() / _folder(e["app"]) / e["kind"]
     last = d / "last.json"
-    prev = _forget(_entry(last), set(e.get("moved_ids") or []))
-    e = {k: v for k, v in e.items() if k != "moved_ids"}
-    e = _carry_unchecked(_mark_gitleaks(e), prev)
+    raw = _entry(last)
+    renamed = _renamed(raw, _legacy_renames(raw, e.get("legacy_ids") or {}))
+    prev = _forget(renamed, set(e.get("moved_ids") or []))
+    e = {k: v for k, v in e.items() if k not in ("moved_ids", "legacy_ids")}
+    e = _carry_unchecked(_mark_gitleaks(_mark_no_mark(e)), prev)
     e = {**e, "seen": {**_seen(prev), **_seen({"findings": e["findings"]})}}
     tmp = d / "last.json.tmp"
     try:
         d.mkdir(parents=True, exist_ok=True)
-        old = last.read_bytes() if prev else None
+        old = None
+        if prev:   # ID lama dipetakan: prev.json ikut memakai ID baru, supaya tanda (baru) di status tak salah
+            old = last.read_bytes() if renamed is raw else json.dumps(renamed, indent=1, ensure_ascii=False).encode()
         # tulis dulu, baru tukar: gagal di mana pun tak menghapus last.json, dan prev.json baru diganti
         # SETELAH last.json berhasil (kalau tidak, perbandingan berikutnya memakai basis yang salah)
         tmp.write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -313,10 +343,7 @@ def mark(finding_id: str, reason: str | None, app: str | None = None) -> str:
     Hanya mengubah checklist status; laporan dan skor scan tidak berubah."""
     if reason is not None and not reason.strip():
         raise ValueError("alasan wajib diisi: kenapa temuan ini aman?")
-    if reason is not None and TWIN_SUFFIX.search(finding_id):
-        raise ValueError(f"{finding_id} adalah temuan kembar yang hanya dibedakan urutan; tandanya bisa pindah ke "
-                         "temuan lain saat kode berubah, jadi tidak bisa ditandai dicek aman. Bereskan temuannya.")
-    folder = _one_app(finding_id, app)
+    folder = _markable_folder(finding_id, app) if reason is not None else _one_app(finding_id, app)
     path = folder / CHECKED_FILE
     old = _checked(path)
     if old is None and path.exists():   # jangan timpa: semua tanda dicek aman lain akan hilang
@@ -327,6 +354,20 @@ def mark(finding_id: str, reason: str | None, app: str | None = None) -> str:
     path.write_text(json.dumps(checked, indent=1, ensure_ascii=False), encoding="utf-8")
     return (f"{finding_id} ditandai dicek aman di {folder.name}" if reason is not None
             else f"{finding_id} kembali belum dicek di {folder.name}")
+
+
+def _markable_folder(finding_id: str, app: str | None) -> Path:
+    """Folder app untuk menandai dicek aman. Ditolak bila tandanya bisa menutupi temuan lain: kembar (-2, -3,
+    dicek sebelum mencari app) dan temuan yang ditandai scanner `no_mark` (key PEM tak terbaca utuh)."""
+    if TWIN_SUFFIX.search(finding_id):
+        raise ValueError(f"{finding_id} adalah temuan kembar yang hanya dibedakan urutan; tandanya bisa pindah ke "
+                         "temuan lain saat kode berubah, jadi tidak bisa ditandai dicek aman. Bereskan temuannya.")
+    folder = _one_app(finding_id, app)
+    if any((_seen(_entry(p)).get(finding_id) or {}).get("no_mark") for p in folder.glob("*/last.json")):
+        raise ValueError(f"{finding_id} memuat key PEM yang isinya tak terbaca utuh; ID-nya tak mengikuti nilai key, "
+                         "jadi tandanya bisa menutupi key lain yang belum dicek. Tidak bisa ditandai dicek aman: "
+                         "bereskan temuannya.")
+    return folder
 
 
 def _checked(path: Path) -> dict | None:

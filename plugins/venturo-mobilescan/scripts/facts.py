@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 import tempfile
@@ -298,17 +299,140 @@ _SECRET_RX = (
     ("Slack token",         r"xox[baprs]-[A-Za-z0-9-]{10,48}"),
     ("Stripe live key",     r"sk_live_[A-Za-z0-9]{24,}"),
     ("Google OAuth secret", r"GOCSPX-[A-Za-z0-9_-]{20,}"),
-    ("Private key (PEM)",   r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
 )
+PEM_LABEL = "Private key (PEM)"
+_PEM_HEAD_RX = re.compile(r"-----BEGIN ((?:RSA |EC |OPENSSH |DSA )?)PRIVATE KEY-----")
+_PEM_END_RX = re.compile(r"-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
+PEM_WINDOW = 16384   # jarak header -> END yang dicari (RSA 4096 ~3.3 KB, 8192 ~6.5 KB, plus escape)
+# blok tanpa END: teks sesudah header (base64, spasi, escape, header Proc-Type/DEK-Info), berhenti di `-----`
+_PEM_BODY_RX = re.compile(r"(?:(?!-----)[A-Za-z0-9+/=\s:,\\-]){1,%d}" % PEM_WINDOW)
+_PEM_B64_RUN = re.compile(r"[A-Za-z0-9+/=]+")   # potongan base64; pemisah apa pun (baris, `","`, `%0A`) dibuang
+# blok TANPA END: isi key = baris base64 acak (huruf besar + kecil + angka, >= 24 karakter). Teks biasa setelah
+# konstanta header (pesan berspasi, identifier tanpa angka, nama algoritma pendek) bukan isi key.
+_PEM_DATA_LINE = re.compile(r"(?=[^\s]*\d)(?=[^\s]*[a-z])(?=[^\s]*[A-Z])[A-Za-z0-9+/=]{24,}")
+# blok BER-END: cukup satu potongan acak (Ed25519 bungkus 16 pun lolos); kata/identifier library di antara
+# konstanta BEGIN dan END (tanpa angka) bukan isi key
+_PEM_DATA_PIECE = re.compile(r"(?=[^\s]*\d)(?=[^\s]*[a-z])(?=[^\s]*[A-Z])[A-Za-z0-9+/=]{16,}")
+_PEM_TAIL_CHARS = frozenset(string.ascii_letters + string.digits + "+/=\\ \t\r\n")   # base64 + spasi + escape
+# pemisah baris tertulis `\n` / `\\n` / `\t` / `\u000a` (string JSON / kode) -> baris baru
+_PEM_ESCAPES = re.compile(r"\\+(?:[nrt]|u000[adAD])")   # escape baris tertulis -> key sama = digest sama
+_PEM_HEADER_ONLY, _PEM_UNREADABLE = "<pem: header saja>", "<pem: isi tak utuh>"   # penanda digest, bukan nilai
+PEM_MIN_DATA = 64   # jumlah karakter baris data minimal = isi key (satu baris PEM penuh)
+SECRETS_SHOWN_PER_TYPE, SECRETS_SHOWN = 5, 10   # batas TAMPILAN saja; ID temuan memakai semua secret
+
+
+def first_per_type(items: list[dict], n: int = SECRETS_SHOWN_PER_TYPE) -> list[dict]:
+    """n item pertama per `type`, urutan tetap (potongan tampilan)."""
+    count: dict[str, int] = {}
+    out = []
+    for x in items:
+        count[x["type"]] = count.get(x["type"], 0) + 1
+        if count[x["type"]] <= n:
+            out.append(x)
+    return out
+
+
+def shown_secrets(secs: list[dict]) -> list[dict]:
+    """Secret yang ditulis satu per satu di laporan; sisanya cukup jumlahnya."""
+    return first_per_type(secs)[:SECRETS_SHOWN]
+
+
+def _is_key_data(text: str) -> bool:
+    """Teks tanpa pasangan BEGIN/END memuat data key (bukan teks lain yang kebetulan bersebelahan dengan konstanta
+    header/END): header Proc-Type (key terenkripsi), atau potongan base64 acak berjumlah >= PEM_MIN_DATA karakter."""
+    text = _PEM_ESCAPES.sub("\n", text)
+    if text.lstrip().startswith("Proc-Type:"):
+        return True
+    return sum(len(w) for w in _PEM_B64_RUN.findall(text) if _PEM_DATA_LINE.fullmatch(w)) >= PEM_MIN_DATA
+
+
+def _orphan_key_end(txt: str, paired: set[int]) -> bool:
+    """END tanpa header pasangan yang didahului data key: header ditulis terpotong (`"-----BEGIN RSA " + "PRIVATE
+    KEY-----..."`) atau tak dikenali. Konstanta END library (tanpa data di depannya) tidak dihitung."""
+    for e in _PEM_END_RX.finditer(txt):
+        if e.start() in paired:
+            continue
+        start, lo = e.start(), max(0, e.start() - PEM_WINDOW)
+        while start > lo and txt[start - 1] in _PEM_TAIL_CHARS:   # hanya baris base64 yang menempel di depan END
+            start -= 1
+        if _is_key_data(txt[start:e.start()]):
+            return True
+    return False
+
+
+def _pem_ended(txt: str, h) -> tuple[str, str, int] | None:
+    """(isi, blok, posisi END) bila header `h` diikuti END sejenis dalam PEM_WINDOW sebelum header berikutnya dan
+    isinya tak kosong. Isi = potongan base64 digabung, jadi bentuk penyimpanan apa pun (baris asli, `\n` tertulis,
+    array `["..","MII.."]`, sambungan string, `&#10;`, `%0A`) tetap terbaca sebagai key dan ID-nya mengikuti nilainya."""
+    end_tag = f"-----END {h.group(1)}PRIVATE KEY-----"
+    limit = h.end() + PEM_WINDOW + len(end_tag)
+    nxt = txt.find("-----BEGIN", h.end(), limit)
+    end = txt.find(end_tag, h.end(), nxt if nxt >= 0 else limit)
+    if end < 0:
+        return None
+    pieces = _PEM_B64_RUN.findall(_PEM_ESCAPES.sub("\n", txt[h.end():end]))
+    if not any(_PEM_DATA_PIECE.fullmatch(p) for p in pieces):
+        return None
+    return "".join(pieces), txt[h.start():end + len(end_tag)], end
+
+
+def _pem_unreadable(match: str) -> dict:
+    """Entri key PEM tak utuh: digest penanda tetap (bukan nilai), temuan tak boleh ditandai dicek aman."""
+    return {"type": PEM_LABEL, "match": match, "unreadable": True, "digest": gitleaks_run.value_digest(_PEM_UNREADABLE)}
+
+
+def _pem_secrets(txt: str) -> list[dict]:
+    """Key PEM dari ISI blok sampai -----END-----: header sama untuk semua key, jadi tak membedakan key.
+    Spasi dan `\\n` tertulis dibuang dulu (key sama, format beda = satu key). Header tanpa isi (konstanta
+    library) = satu entri header_only, boleh dicek aman. Blok ber-END dengan isi apa pun = key utuh (ID ikut
+    isinya, jadi tanda dicek aman tak bisa menutupi key lain). Ada data key tapi tanpa END (terpotong di biner)
+    = unreadable: ID tak bisa mengikuti nilainya, jadi tak boleh ditandai dicek aman. Keduanya memakai digest
+    penanda tetap: begitu keadaan ini muncul (atau key utuh bertambah), ID temuan berubah dan tanda dicek
+    aman lama tidak menutupinya."""
+    paired: set[int] = set()
+    entries = [_pem_entry(txt, h, paired) for h in _PEM_HEAD_RX.finditer(txt)]
+    if _orphan_key_end(txt, paired):
+        entries.append(_pem_unreadable(""))
+    keep: dict[str, dict] = {}
+    for e in entries:   # satu entri per digest: key sama sekali, tak utuh / header saja (digest tetap) sekali
+        keep.setdefault(e["digest"], e)
+    state = lambda e: 2 if e.get("header_only") else 1 if e.get("unreadable") else 0
+    return sorted(keep.values(), key=lambda e: (state(e), e["digest"]))
+
+
+def _pem_entry(txt: str, h, paired: set[int]) -> dict:
+    """Satu header PEM -> entri key utuh / tak utuh / header saja. Posisi END yang dipakai dicatat di `paired`."""
+    block = _pem_ended(txt, h)
+    if block:
+        paired.add(block[2])
+        return {"type": PEM_LABEL, "match": block[1], "digest": gitleaks_run.value_digest(block[0])}
+    body = _PEM_BODY_RX.match(txt, h.end())
+    if _is_key_data(body.group(0) if body else ""):
+        return _pem_unreadable(h.group(0))
+    return {"type": PEM_LABEL, "match": h.group(0), "header_only": True, "digest": gitleaks_run.value_digest(_PEM_HEADER_ONLY)}
 
 
 def scan_embedded_secrets(txt: str) -> list[dict]:
-    """Cari pola secret low-FP di teks (string libapp.so)."""
+    """Cari pola secret low-FP di teks (string libapp.so / DEX). Semua yang cocok ikut (digest = ID temuan);
+    pemanggil memotong hanya untuk tampilan (shown_secrets)."""
     out: list[dict] = []
     for label, rx in _SECRET_RX:
-        for m in sorted(set(re.findall(rx, txt)))[:5]:
-            out.append({"type": label, "match": m, "digest": gitleaks_run.value_digest(m)})
-    return out[:10]
+        out += [{"type": label, "match": m, "digest": gitleaks_run.value_digest(m)} for m in sorted(set(re.findall(rx, txt)))]
+    return out + _pem_secrets(txt)
+
+
+def legacy_secret_contents(secs: list[dict], pem_heads: set[str], keys: list[dict], aiza_digests: list[str]) -> dict:
+    """`content` temuan menurut rumus sebelum FEI-158 (PEM = hash header, hanya 5 per jenis / 10 total ikut).
+    Hanya untuk memetakan ID lama di riwayat ke ID baru (history.record): temuan yang sama tak tercatat
+    beres + baru. Tanda dicek aman tidak ikut pindah.
+    ponytail: hapus setelah semua riwayat lokal sudah di-scan ulang dengan versi ini."""
+    old = [s["digest"] for s in first_per_type([s for s in secs if s["type"] != PEM_LABEL])]
+    old += [gitleaks_run.value_digest(h) for h in sorted(pem_heads)][:SECRETS_SHOWN_PER_TYPE]
+    old_keys = first_per_type(keys)
+    return {"embedded": gitleaks_run.values_content(old[:SECRETS_SHOWN]),
+            "dart_keys": gitleaks_run.values_content(aiza_digests[:MAX_DART_KEYS]),
+            **{f"backend_{kind}": gitleaks_run.values_content(k["digest"] for k in old_keys if k["kind"] == kind)
+               for kind in ("secret", "public", "token")}}
 
 
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -358,13 +482,14 @@ def _jwt_role(token: str) -> str | None:
 def scan_backend_keys(txt: str) -> list[dict]:
     """Key Supabase format baru + JWT tertanam, diklasifikasi:
     secret (sb_secret_, JWT role=service_role) / public (sb_publishable_, JWT role=anon) /
-    token (JWT lain: peran tak dikenal, perlu dicek manusia)."""
+    token (JWT lain: peran tak dikenal, perlu dicek manusia). Semua key ikut (digest = ID temuan); tampilan
+    dipotong pemanggil (first_per_type)."""
     out: list[dict] = []
-    for m in sorted({m.group(0) for m in _SB_KEY_RX.finditer(txt)})[:5]:
+    for m in sorted({m.group(0) for m in _SB_KEY_RX.finditer(txt)}):
         kind = "secret" if m.startswith("sb_secret_") else "public"
         out.append({"type": "Supabase key", "kind": kind, "role": None, "masked": _mask(m),
                     "digest": gitleaks_run.value_digest(m)})
-    for m in sorted(set(_JWT_RX.findall(txt)))[:5]:
+    for m in sorted(set(_JWT_RX.findall(txt))):
         role = _jwt_role(m)
         kind = {"service_role": "secret", "anon": "public"}.get(role or "", "token")
         out.append({"type": "JWT", "kind": kind, "role": role, "masked": _mask(m),
@@ -459,15 +584,19 @@ def _crypto_facts(txt: str) -> dict:
 
 def _secret_facts(txt: str) -> dict:
     """Bucket Firebase, key Google, secret berketepatan tinggi, dan key Supabase/JWT di biner."""
+    secs, pem_heads = scan_embedded_secrets(txt), {h.group(0) for h in _PEM_HEAD_RX.finditer(txt)}
+    keys = scan_backend_keys(txt)
     return {
         # bucket Firebase Storage (tanpa skema http:// → luput dari host_rx) & key Google
         # yang terkubur di snapshot Dart (gitleaks sering lewat di .so biner)
         "fb_buckets": sorted({b.lower() for b in re.findall(
             r'[a-z0-9][a-z0-9.-]*\.(?:firebasestorage\.app|appspot\.com)', txt, re.I)})[:MAX_LISTED],
-        "dart_api_keys": (aiza := sorted(set(re.findall(r'AIza[A-Za-z0-9_-]{35}', txt)))[:MAX_DART_KEYS]),
-        "dart_api_key_digests": [gitleaks_run.value_digest(k) for k in aiza],
-        "embedded_secrets": scan_embedded_secrets(txt),   # AWS/GitHub/Stripe/PEM di biner (gitleaks lewati .so)
-        "backend_keys": scan_backend_keys(txt),           # Supabase sb_*/JWT, diklasifikasi secret/public/token
+        # semua key ikut ID temuan; tampilan dipotong MAX_DART_KEYS di aturan
+        "dart_api_keys": (aiza := sorted(set(re.findall(r'AIza[A-Za-z0-9_-]{35}', txt)))),
+        "dart_api_key_digests": (aiza_d := [gitleaks_run.value_digest(k) for k in aiza]),
+        "embedded_secrets": secs,                         # AWS/GitHub/Stripe/PEM di biner (gitleaks lewati .so)
+        "backend_keys": keys,                             # Supabase sb_*/JWT, diklasifikasi secret/public/token
+        "legacy_contents": legacy_secret_contents(secs, pem_heads, keys, aiza_d),
     }
 
 

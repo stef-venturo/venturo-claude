@@ -68,7 +68,7 @@ def _dart_findings(facts: dict, re_facts: dict, F: Findings) -> None:
     dart.firebase_storage_finding(re_facts, F)
     dart.dart_google_key_finding(facts, re_facts, F)
     dart.embedded_secret_finding(re_facts, F)
-    dart._backend_key_findings(re_facts.get("backend_keys") or [], dart.SRC_DART, F)
+    dart._backend_key_findings(re_facts.get("backend_keys") or [], dart.SRC_DART, F, legacy=re_facts.get("legacy_contents"))
     dart.cleartext_url_findings(re_facts, cleartext_policy(facts), F)
     dart.shared_pref_finding(re_facts, F)
     dart.endpoint_finding(re_facts, F)

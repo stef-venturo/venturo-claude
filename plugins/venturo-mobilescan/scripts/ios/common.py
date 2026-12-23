@@ -156,11 +156,15 @@ def mask_random(text: str) -> str:
                   text)
 
 
+INTERNAL_KEYS = frozenset({"SecretHash", "legacy_id"})   # dipakai di dalam program, tak ditulis ke JSON
+
+
 def public(x, key: str | None = None, drop_hash: bool = False):
     """Salinan laporan yang aman ditulis/dibaca: semua teks lewat mask_random (kecuali KEEP_RAW).
-    drop_hash=True juga membuang SecretHash (untuk JSON; HTML masih butuh hash untuk ID)."""
+    drop_hash=True juga membuang SecretHash dan legacy_id (untuk JSON; HTML masih butuh hash untuk ID;
+    legacy_id hanya untuk memetakan riwayat)."""
     if isinstance(x, dict):
-        return {k: public(v, k, drop_hash) for k, v in x.items() if not (drop_hash and k == "SecretHash")}
+        return {k: public(v, k, drop_hash) for k, v in x.items() if not (drop_hash and k in INTERNAL_KEYS)}
     if isinstance(x, list):
         return [public(v, key, drop_hash) for v in x]
     return mask_random(x) if isinstance(x, str) and key not in KEEP_RAW else x

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import rules_dart as dart
 from dex_strings import DEX_LOCATION, SRC_DEX
+from facts import MAX_DART_KEYS
 from findings import Findings
 from gitleaks_run import values_content
 from rules_manifest import SRC_MANIFEST, cleartext_policy
@@ -29,7 +30,8 @@ def dex_findings(facts: dict, re_facts: dict, secrets: list[dict], F: Findings) 
     dart.firebase_storage_finding(re_facts, F, src=SRC_DEX, loc=DEX_LOCATION)
     google_key_in_code_finding(facts, re_facts, F)
     embedded_secret_finding(re_facts, F)
-    dart._backend_key_findings(re_facts.get("backend_keys") or [], SRC_DEX, F, loc=DEX_LOCATION)
+    dart._backend_key_findings(re_facts.get("backend_keys") or [], SRC_DEX, F, loc=DEX_LOCATION,
+                               legacy=re_facts.get("legacy_contents"))
     dart.cleartext_url_findings(re_facts, cleartext_policy(facts), F, src=SRC_DEX, loc=DEX_LOCATION)
     shared_pref_finding(re_facts, F)
     dart.endpoint_finding(re_facts, F, src=SRC_DEX, loc=DEX_LOCATION)
@@ -79,28 +81,30 @@ def weak_cipher_finding(re_facts: dict, F: Findings) -> None:
 def google_key_in_code_finding(facts: dict, re_facts: dict, F: Findings) -> None:
     keys = re_facts.get("dart_api_keys") or []
     if keys and "google_api_key" not in facts.get("res_keys", []):
-        masked = [f"key AIza #{i} (nilai disembunyikan, {len(k)} karakter)" for i, k in enumerate(keys, 1)]
-        F.add(SRC_DEX, "medium", "suspected", "MSTG-PLATFORM-1", "API key Google tertanam di kode Kotlin/Java, tak terbukti dibatasi",
+        masked = [f"key AIza #{i} (nilai disembunyikan, {len(k)} karakter)" for i, k in enumerate(keys[:MAX_DART_KEYS], 1)]
+        F.add_with_legacy(SRC_DEX, "medium", "suspected", "MSTG-PLATFORM-1", "API key Google tertanam di kode Kotlin/Java, tak terbukti dibatasi",
               DEX_LOCATION, f"{len(keys)} key AIza… di string kode (tak terlihat di resources)",
               "Batasi API key (Application+API restrictions di Google Cloud).", cwe="CWE-312", tags=["config"],
               cvss="GOOGLE_KEY", content=values_content(re_facts.get("dart_api_key_digests") or []),
+              legacy_content=(re_facts.get("legacy_contents") or {}).get("dart_keys"),
               why=("Severity medium (suspected): key Google tertanam di kode dan tidak terbukti dibatasi. "
                    "Bukan high: key ini tidak membuka data dengan sendirinya, data tetap dijaga Rules. "
                    "Bukan low: tanpa batasan paket/SHA-1 bisa dipakai dari luar (kuota/biaya)."),
               impact="Tanpa batasan paket+SHA, key ini bisa dipakai orang lain dari app/skrip mereka, membebani kuota atau biaya proyek.",
-              detail="\n".join(masked), highlight=masked)
+              detail="\n".join(masked + dart.more_line(len(keys), len(masked))), highlight=masked)
 
 
 def embedded_secret_finding(re_facts: dict, F: Findings) -> None:
     secs = re_facts.get("embedded_secrets") or []
     if secs:
-        masked = [f"{s['type']} #{i} (nilai disembunyikan, {len(s['match'])} karakter)" for i, s in enumerate(secs, 1)]
+        masked = dart.embedded_masked(secs)
         types = sorted({s["type"] for s in secs})
-        F.add(SRC_DEX, "critical", "suspected", "MSTG-STORAGE-1", "Secret/kredensial tertanam di kode Kotlin/Java (DEX)",
+        F.add_with_legacy(SRC_DEX, "critical", "suspected", "MSTG-STORAGE-1", "Secret/kredensial tertanam di kode Kotlin/Java (DEX)",
               DEX_LOCATION, f"{len(secs)} secret: {', '.join(types)}",
               "Cabut & rotasi secret yang bocor; jangan hardcode di klien, pakai backend / secret manager.",
               cwe="CWE-798", tags=["secret"], cvss="EMBEDDED_SECRET",
               content=values_content(s.get("digest") for s in secs),
+              legacy_content=(re_facts.get("legacy_contents") or {}).get("embedded"), **dart.embedded_no_mark(secs),
               why=("Severity critical (suspected): pola secret berketepatan tinggi (AWS/GitHub/Stripe/PEM, prefiks khas) "
                    "ada di string kode app (CVSS 9.3). Bukan high: pola ini jarang salah, siapa pun bisa mengambilnya "
                    "tanpa syarat, dan nilainya memberi akses penuh ke cloud/repo/pembayaran. "

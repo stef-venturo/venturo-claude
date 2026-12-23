@@ -154,7 +154,9 @@ def remember(kind: str, report: dict, items: list[dict], who: tuple[str | None, 
     e = history.entry(kind, app or name or "app", name, (report.get("summary") or {}).get("score"), items, str(where))
     report["previous_scan"] = history.record({**e, "gitleaks_skipped": gitleaks_skipped(report),
                                               "gitleaks_ids": [x["id"] for x in items if history.is_gitleaks(x)],
-                                              "moved_ids": _moved_ids(kind, report)})
+                                              "moved_ids": _moved_ids(kind, report),
+                                              "legacy_ids": {x["id"]: x["legacy_id"] for x in items if x.get("legacy_id")},
+                                              "no_mark_ids": [x["id"] for x in items if x.get("no_mark")]})
     return report["previous_scan"]
 
 
