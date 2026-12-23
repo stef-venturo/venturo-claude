@@ -61,6 +61,8 @@ Nama atau paket yang persis sama didahulukan (`com.acme.todo` tidak ikut memilih
 Kalau `--app` disebut tapi app itu tidak punya ID tersebut, perintah menolak (tidak pindah ke app lain).
 ID berakhiran `-2`, `-3` adalah temuan kembar yang hanya dibedakan urutan, jadi tandanya bisa pindah ke
 temuan lain; perintah menolak menandainya. Sampaikan ke user bahwa temuan itu harus dibereskan, bukan diterima.
+Begitu juga temuan secret tertanam yang memuat key PEM tak terbaca utuh (terpotong di biner): ID-nya tidak bisa
+mengikuti nilai key, jadi perintah menolak menandainya.
 Tanda pada secret menempel ke nilai secret-nya: kalau secret itu dirotasi atau diganti, yang baru muncul
 sebagai temuan baru dan perlu dicek ulang.
 Alasan yang diawali `-` (mis. `-n/a`) ditulis setelah `--`: `--cek <ID> --app <nama app> -- "-n/a"`.
