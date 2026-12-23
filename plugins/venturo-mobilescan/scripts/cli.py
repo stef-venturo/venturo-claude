@@ -374,7 +374,7 @@ def _gradle_project(repo: Path):
 def to_json(data) -> str:
     """Satu-satunya jalan laporan/riwayat jadi teks JSON."""
     # tanpa SecretHash (cukup untuk ID di dalam program) + jaring pengaman teks berbentuk key/token
-    return json.dumps(public(data, drop_hash=True), indent=1, ensure_ascii=False)
+    return json.dumps(public(data, drop_internal=True), indent=1, ensure_ascii=False)
 
 
 def write_report(data: dict, html: str | None, stem: Path, fmt: str, stdout: bool) -> None:
@@ -482,10 +482,13 @@ def print_combined_summary(comb: dict) -> None:
 def outside_app_line(src: dict) -> str | None:
     """Monorepo: ringkasan temuan di luar folder app (tidak masuk daftar temuan app, tidak ikut APK)."""
     import merge
+    import render_source
     out = src.get("outside_app")
     if not out:
         return None
     secrets = f"{len(merge.secret_items(out))} secret" if "history" in out else "secret tidak dicek"
+    if render_source.outside_history_cut(src):
+        secrets += " (riwayat git terpotong: clone dangkal, commit lama tidak dicek)"
     return (f"  di luar folder app {public(out['app_dir'])} (tidak dihitung, tidak ikut APK): "
             f"{secrets}, {len(out.get('credential_files') or [])} file kredensial")
 

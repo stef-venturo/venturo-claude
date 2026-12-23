@@ -445,10 +445,10 @@ def permission_findings(facts: dict, F: Findings) -> None:
 def _write_external_finding(facts: dict, all_perms: list[str], F: Findings) -> None:
     tsdk = facts.get("target_sdk") or 0
     # scoped storage dipaksa bila app tak bisa jalan di Android <=9 dan targetSdk >= 30
-    no_effect = facts.get("min_sdk", 0) >= SCOPED_STORAGE_MIN_SDK and tsdk >= SCOPED_STORAGE_TARGET_SDK
+    no_effect = (facts.get("min_sdk") or 0) >= SCOPED_STORAGE_MIN_SDK and tsdk >= SCOPED_STORAGE_TARGET_SDK
     F.add(SRC_MANIFEST, "info" if no_effect else "low", "confirmed" if no_effect else "suspected", "MSTG-STORAGE-2",
           "Izin tulis penyimpanan bersama diminta" + (" (tidak berpengaruh di app ini)" if no_effect else " (berisiko di Android 9 ke bawah)"),
-          "AndroidManifest", f"WRITE_EXTERNAL_STORAGE diminta, minSdk={facts.get('min_sdk')}, targetSdk={tsdk}",
+          "AndroidManifest", f"WRITE_EXTERNAL_STORAGE diminta, minSdk={facts.get('min_sdk') or '?'}, targetSdk={tsdk}",
           "Hapus izin bila tak perlu; pakai scoped storage / penyimpanan internal.", cwe="CWE-276", tags=["storage"],
           cvss=None if no_effect else "WRITE_EXTERNAL",
           why=("Severity info: minSdk 29+ dan targetSdk 30+ berarti scoped storage selalu berlaku, izin ini tidak "

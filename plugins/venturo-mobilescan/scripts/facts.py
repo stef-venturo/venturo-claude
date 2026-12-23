@@ -507,7 +507,7 @@ def _is_placeholder_host(host: str) -> bool:
     return any(_PLACEHOLDER_LABEL.match(lbl) for lbl in host.split("."))
 
 
-_TLD = r"(?:id|app|com|io|net|co|org|dev|xyz|co\.id|or\.id|cloud|site|tech|info|biz|my\.id)"
+_TLD = r"(?:id|app|com|io|net|co|org|dev|xyz|co\.id|or\.id|cloud|site|tech|info|biz|pro|my\.id)"
 
 # domain namespace/skema XML & dokumentasi yg sering tertanam di data library (ICU, XML,
 # parser) -> BUKAN backend app. Dipakai menyaring cleartext_urls. TIDAK memuat localhost/
@@ -562,9 +562,10 @@ def _is_backend_http_url(u: str) -> bool:
 
 
 def _cleartext_urls(txt: str) -> list[str]:
-    # URL yang diikuti '@' = bagian userinfo (user:password@host), bukan host: diganti host setelah '@'
-    found = [m.group(0) for m in re.finditer(r'http://[A-Za-z0-9.\-]+(?::\d{2,5})?(?![\w.-])(?![^\s/"\'@]*@)', txt)]
-    found += [f"http://{h}" for h in re.findall(r'http://[^\s/@"\']+@([A-Za-z0-9.\-]+)', txt)]
+    # URL yang diikuti '@' = bagian userinfo (user:password@host), bukan host: diganti host setelah '@'.
+    # Userinfo berhenti di / ? #: '@' di query/fragment (`?email=a@b.co`) bukan userinfo, host tetap yang depan.
+    found = [m.group(0) for m in re.finditer(r'http://[A-Za-z0-9.\-]+(?::\d{2,5})?(?![\w.-])(?![^\s/?#"\'@]*@)', txt)]
+    found += [f"http://{h}" for h in re.findall(r'http://[^\s/?#@"\']+@([A-Za-z0-9.\-]+)', txt)]
     return sorted({u for u in found if _is_backend_http_url(u)})[:MAX_LISTED]
 
 

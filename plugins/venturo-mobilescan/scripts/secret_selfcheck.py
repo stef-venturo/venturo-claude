@@ -1,5 +1,5 @@
 """Selfcheck akurasi secret & URL (FEI-158): ID dari isi key PEM, batas 5/10 hanya tampilan, ID lama
-dipetakan di riwayat tanpa membawa tanda dicek aman.
+dipetakan di riwayat tanpa membawa tanda dicek aman, awalan key dikenal selalu disamarkan, host URL.
 Nilai palsu dirakit acak saat runtime dan tak pernah dicetak: file ini sendiri tak boleh terbaca
 sebagai kredensial, dan pesan assert tidak memuat nilai."""
 from __future__ import annotations
@@ -17,6 +17,7 @@ import history
 import rules_dart
 import rules_dex
 from findings import Findings
+from ios.common import mask_random
 
 _UP = string.ascii_uppercase + string.digits
 _ALNUM = string.ascii_letters + string.digits
@@ -244,6 +245,60 @@ def _check_legacy_guards() -> None:
         assert "ditandai dicek aman" in history.mark("F-bbbbbb", "aman", "com.n"), "no_mark ikut scan terakhir"
 
 
+def _check_known_prefix_masked() -> None:
+    aws, ghp = _aws(), "ghp_" + _rand(_ALNUM, GHP_TAIL - 1) + secrets.choice(string.digits)
+    aws_letters = "AKIA" + _rand(string.ascii_uppercase, AWS_TAIL)   # ~3.6% key AWS asli tanpa angka
+    sk = "sk_live_" + _rand(_ALNUM, SB_TAIL - 1) + secrets.choice(string.digits)
+    for text in (f"assets/{aws}.json:1", f"lib/{ghp}/config.dart", f"{aws}.env", f"https://{aws}.example.com/x",
+                 f"assets/{aws_letters}.json", f"ghp_{_rand(string.ascii_letters, GHP_TAIL)}-{sk}.json"):
+        assert aws_letters not in mask_random(text) and sk not in mask_random(text), "AWS tanpa angka / kecocokan kedua"
+        out = mask_random(text)
+        assert aws not in out and ghp not in out, "awalan key dikenal selalu disamarkan"
+    for name in ("assets/launch_background.json:3", "lib/firebase_options.dart", "res/drawable-xxhdpi/ic_launcher_foreground.png",
+                 "lib/src/feature_flags_v2.dart", "https://api-staging01.venturo.pro/v1",
+                 "https://a7k2m9q4z8w3b5.venturo.pro/v1", "sk_test_runner.dart", "lib/sk_test_runner_helper.dart",
+                 "lib/eyJsonParserHelper.dart",
+                 "android/app/src/main/res/values/strings.xml"):
+        assert mask_random(name) == name, f"nama file / host biasa tetap utuh: {name}"
+
+
+def _check_url_host() -> None:
+    urls = facts._cleartext_urls
+    assert urls("http://api.x.id?email=a@b.co") == ["http://api.x.id"], "@ di query bukan userinfo"
+    assert urls("http://api.x.id#a@b.co") == ["http://api.x.id"], "@ di fragment bukan userinfo"
+    assert urls("http://api.x.id/path?e=a@b.co") == ["http://api.x.id"], "@ setelah path"
+    assert urls("http://u:" + _rand(_ALNUM, PIN_LEN) + "@dev.x.id/a") == ["http://dev.x.id"], "userinfo tetap: host setelah @"
+    assert "api.venturo.pro" in facts._facts_from_text("https://api.venturo.pro/v1/x")["hosts"], "host .pro dikenali"
+
+
+def _check_report_edges() -> None:
+    """Urutan gitleaks tetap, clone dangkal disebut di bagian luar app, teks HTML di-escape, minSdk kosong."""
+    import random
+    import cli
+    import render
+    import render_source
+    from rules_manifest import _write_external_finding
+    spots = [("aws", "b.env"), ("aws", "a.env"), ("gh", "a.env"), ("aws", "a.env")]   # dua baris sama di a.env
+    rows = [{"RuleID": r, "File": f, "StartLine": len(spots) - i % 2, "SecretHash": f"{i:0{gitleaks_run.HASH_HEX}x}"}
+            for i, (r, f) in enumerate(spots)]
+    want = gitleaks_run._clean(rows)
+    for _ in range(SHUFFLES):
+        assert gitleaks_run._clean(random.sample(rows, len(rows))) == want, "urutan gitleaks tetap antar scan"
+    out = {"app_dir": "mobile", "history": [], "working_tree": [], "credential_files": []}
+    shallow = {"gitleaks": {"ran": True, "history_shallow": True}, "outside_app": out}
+    assert "clone dangkal" in cli.outside_app_line(shallow), "baris luar app menyebut riwayat terpotong"
+    assert "clone dangkal" not in cli.outside_app_line({**shallow, "gitleaks": {"ran": True}}), "clone penuh: tanpa catatan"
+    assert "clone dangkal" in render_source.outside_app_section(shallow), "HTML luar app juga"
+    tag = "<b>skor</b>"
+    cv = {"score": tag, "band": "<i>", "vector": "CVSS:3.1/AV:N", "basis": ""}
+    assert tag not in render._cvss_line(cv) and tag not in render._cvss_line({**cv, "conditional": True}), "skor di-escape"
+    view = {"code_limited": False, "score_display": 1, "score_unit": True}
+    assert "<x>" not in render._exec_summary(view, {}, {"level": "<x>"}, []), "label sensitivitas di-escape"
+    F = Findings()
+    _write_external_finding({"min_sdk": None, "target_sdk": 33}, ["android.permission.WRITE_EXTERNAL_STORAGE"], F)
+    assert F.items and F.items[0]["severity"] == "low", "minSdk kosong: tak crash, dianggap terburuk"
+
+
 def run() -> None:
     with history.temp_history_dir():   # garam hash di folder sementara, bukan riwayat asli
         _check_pem_digest()
@@ -253,9 +308,12 @@ def run() -> None:
         _check_pem_finding_ids()
         _check_embedded_limits()
         _check_key_limits()
+        _check_known_prefix_masked()
+        _check_url_host()
+        _check_report_edges()
     _check_legacy_history()
     _check_legacy_guards()
-    print("secret selfcheck OK (PEM dari isi, batas tampilan, ID lama dipetakan)")
+    print("secret selfcheck OK (PEM dari isi, batas tampilan, ID lama dipetakan, awalan dikenal, host URL, tepi laporan)")
 
 
 if __name__ == "__main__":

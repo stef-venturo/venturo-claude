@@ -176,7 +176,15 @@ def _clean(raw) -> list[dict]:
     out = [{k: f[k] for k in SAFE_KEYS if f.get(k) not in (None, "")} for f in raw]
     if not all(_HASH_RX.fullmatch(str(f.get("SecretHash", ""))) for f in out):
         raise ValueError("laporan gitleaks tanpa hash secret yang sah")
-    return out
+    return sorted(out, key=_order)
+
+
+def _order(f: dict) -> tuple:
+    """Urutan tetap antar scan (gitleaks memindai paralel, urutan keluarannya berubah-ubah):
+    temuan kembar (-2, -3) dan temuan wakil per secret jadi sama di setiap scan."""
+    line = f.get("StartLine")
+    return (str(f.get("File", "")), line if isinstance(line, int) else -1, str(f.get("RuleID", "")),
+            str(f.get("Commit", "")), str(f.get("SecretHash", "")), str(f))
 
 
 def run(gitleaks: str, args: list[str], cwd: str | Path | None = None, timeout: int = 300) -> list[dict]:

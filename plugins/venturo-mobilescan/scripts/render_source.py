@@ -103,6 +103,11 @@ def _counts_summary(items: list[dict]) -> str:
     return " · ".join(f"<b>{counts[s]}</b> {SEV_LABEL[s]}" for s in SEV_LABEL if counts[s])
 
 
+def outside_history_cut(src: dict) -> bool:
+    """Secret di luar folder app dicek dari riwayat git yang terpotong (clone dangkal): "0 secret" tak lengkap."""
+    return "history" in (src.get("outside_app") or {}) and bool((src.get("gitleaks") or {}).get("history_shallow"))
+
+
 def outside_app_section(src: dict) -> str:
     """Monorepo: secret & file kredensial di luar folder app. Ditampilkan terpisah, tidak masuk hitungan."""
     out = src.get("outside_app")
@@ -116,6 +121,9 @@ def outside_app_section(src: dict) -> str:
     cards = "\n".join(_card(c) for c in secrets) if secrets else (
         '<p class="lede">Tidak ada secret.</p>' if "history" in out else
         '<p class="lede">Secret tidak dicek (gitleaks tidak jalan).</p>')
+    if outside_history_cut(src):
+        cards += ('<p class="lede">Riwayat git terpotong (clone dangkal): secret di commit lama bagian ini '
+                  'tidak dicek.</p>')
     return (f'\n<section><h2>Di luar app (tidak ikut ke APK)</h2>{intro}{cards}'
             f'<h3>File kredensial ter-commit</h3>{_cred_html(out)}</section>')
 
