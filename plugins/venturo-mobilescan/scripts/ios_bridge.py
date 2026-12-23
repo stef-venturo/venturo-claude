@@ -15,12 +15,14 @@ from cvss_map import rate
 from firebase_guidance import MUST_CHECK_FIREBASE_DB, MUST_CHECK_FIREBASE_STORAGE
 from findings import HIGH_FLOOR, SEV_PENALTY, Findings, compute_score  # noqa: E402
 from ios._tools import StepProgress  # noqa: E402
-from ios.analyzers import native as native_ios
+from ios.ats import exception_for_host
 from ios.common import (  # noqa: E402
     ATS_SCOPED_KEYS, FLUTTER_ENV_RULE, IOS_ENV_RULE, IOS_PLATFORM_LABEL, Finding, ScanSummary, ats_global_loads_ignored,
     load_patterns, redact_secret,
 )
+from ios.controls import ios_controls
 from ios.ios_scanner import scan_ipa  # noqa: E402
+from ios.network import report_endpoints
 from ios.report_coverage import report_coverage  # noqa: E402
 
 
@@ -160,14 +162,16 @@ def _cleartext_hosts(findings: list[Finding]) -> list[str]:
     return sorted(h for h in hosts if h and not any(h == d or h.endswith("." + d) for d in ignored))
 
 
+def _global_http_allowed(ats: dict) -> bool:
+    return ats.get("NSAllowsArbitraryLoads") is True and not ats_global_loads_ignored(ats)
+
+
 def _ats_cleartext_rule(ats: dict, domains: dict, host: str) -> str | None:
     # Domain entries replace global ATS settings, including inherited entries for subdomains.
-    matches = (domain for domain, cfg in domains.items()
-               if host == domain or (cfg.get("NSIncludesSubdomains") is True and host.endswith("." + domain)))
-    domain = max(matches, key=len, default=None)
-    if domain is not None:
-        return "IOS-ATS-EXCEPTIONS" if _allows_insecure_http(domains[domain]) else None
-    if ats.get("NSAllowsArbitraryLoads") is True and not ats_global_loads_ignored(ats):
+    exception = exception_for_host(domains, host)
+    if exception is not None:
+        return "IOS-ATS-EXCEPTIONS" if _allows_insecure_http(exception) else None
+    if _global_http_allowed(ats):
         return "IOS-ATS-ARBITRARY-LOADS"
     if ats.get("NSAllowsArbitraryLoadsInWebContent") is True:
         return "IOS-ATS-WEB-ARBITRARY-LOADS"
@@ -258,48 +262,21 @@ def _to_findings(summary: ScanSummary) -> Findings:
     return F
 
 
-def _ats_control(ats: dict | None) -> dict:
+def _ats_control(meta: dict) -> dict:
+    ats = meta.get("ats")
     ats_note = "Berlaku pada API yang menerapkan ATS."
     relaxed = False
-    if isinstance(ats, dict):
-        scoped = ats_global_loads_ignored(ats)
+    if ats is not None:
         active_keys = [key for key in ATS_SCOPED_KEYS if ats.get(key) is True]
-        relaxed = ((not scoped and ats.get("NSAllowsArbitraryLoads") is True)
-                   or bool(active_keys) or _has_insecure_ats_domains(ats))
+        relaxed = _global_http_allowed(ats) or bool(active_keys) or _has_insecure_ats_domains(ats)
         if active_keys:
             ats_note += " Pengecualian aktif: " + ", ".join(active_keys) + "."
+    unknown = ats is None or meta.get("ats_invalid")
+    if unknown:
+        ats_note = "Konfigurasi ATS tidak sepenuhnya terbaca."
     return {"id": "ats", "label": "App Transport Security",
-            "state": "unknown" if ats is None else "absent" if relaxed else "present",
+            "state": "absent" if relaxed else "unknown" if unknown else "present",
             "note": ats_note}
-
-
-def _keychain_note(summary: ScanSummary) -> str:
-    if summary.native_facts.get("keychain_api"):
-        return "Referensi API Keychain terdeteksi. Verifikasi data dan atribut akses yang digunakan."
-    if summary.code_facts.get("secure_storage"):
-        return "Ada sinyal pustaka secure storage."
-    return "Periksa penyimpanan kredensial di source."
-
-
-def _controls(summary: ScanSummary) -> list[dict]:
-    meta = summary.metadata
-    return [
-        _ats_control(meta.get("ats")),
-        {"id": "keychain", "label": "Keychain", "state": "unknown",
-         "note": _keychain_note(summary)},
-        {"id": "jailbreak", "label": "Deteksi jailbreak", "state": "unknown",
-         "note": "Efektivitas tidak dinilai dari IPA."},
-        {"id": "debugging", "label": "Debugging dinonaktifkan", "state":
-         "unknown" if not meta.get("entitlements_read") else "absent" if meta.get("debuggable") else "present",
-         "note": "get-task-allow dari signature." if meta.get("entitlements_read")
-         else "Entitlements tidak terbaca."},
-    ]
-
-
-def _backend_hosts(summary: ScanSummary) -> list[str]:
-    dart = [h for h in summary.code_facts.get("hosts", []) if not native_ios.is_tool_domain(h)]
-    hosts = dict.fromkeys(dart + summary.native_facts.get("hosts", []))
-    return list(hosts)[:native_ios.MAX_HOSTS]
 
 
 def _code_context(summary: ScanSummary) -> dict:
@@ -308,7 +285,9 @@ def _code_context(summary: ScanSummary) -> dict:
     if not summary.code_facts:
         return context
     from mobilescan import _sensitivity
-    dart = _sensitivity({}, summary.code_facts)
+    # Only pass exact route segments to the shared prefix matcher (e.g. /auth, never /author).
+    facts = summary.code_facts
+    dart = _sensitivity({}, {**facts, "endpoints": facts.get("route_segments", facts.get("endpoints", []))})
     if not context["signals"]:
         return dart
     level = "high" if "high" in (context["level"], dart["level"]) else "medium"
@@ -329,9 +308,22 @@ def _target(summary: ScanSummary) -> dict:
     }
 
 
+def _add_verified_controls(F: Findings, controls: list[dict]) -> None:
+    if any(c["id"] == "debugging" and c["state"] == "present" for c in controls):
+        F.add("ios-static", "info", "confirmed", "MASVS-RESILIENCE", "Debugging via get-task-allow dinonaktifkan",
+              "Signature", "Entitlements tidak memberikan get-task-allow.",
+              "Pertahankan konfigurasi ini untuk rilis.", positive=True, rule_id="IOS-DEBUG-DISABLED",
+              why="Aplikasi tidak memberikan izin ini untuk penyambungan debugger.")
+
+
 def _report(summary: ScanSummary, *, use_gitleaks: bool = True) -> dict:
     """Laporan berbentuk sama dengan build() APK supaya render.render() memakainya apa adanya."""
     F = _to_findings(summary)
+    context = _code_context(summary)
+    controls = ios_controls(summary, context["level"], _ats_control(summary.metadata))
+    coverage = report_coverage(summary, gitleaks=_gitleaks_status(summary, use_gitleaks=use_gitleaks))
+    signals = summary.code_facts.get("rasp_signals", [])
+    _add_verified_controls(F, controls)
     in_scope = summary.platform == "ios"  # Flutter hanya menentukan pemeriksaan khusus Dart.
     score = compute_score(F.items, in_scope)
     counts = {s: sum(1 for x in F.items if x["severity"] == s and not x.get("positive"))
@@ -344,15 +336,15 @@ def _report(summary: ScanSummary, *, use_gitleaks: bool = True) -> dict:
             "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
         },
         "summary": {"score": score, "in_scope": in_scope, "counts": counts,
-                    "good": 0, "rasp": False, "rasp_signals": []},
-        # host backend saja; jalur sengaja tak ditulis (searah laporan APK: jangan jadi peta serangan)
-        "endpoints": {"hosts": _backend_hosts(summary), "path_count": 0},
-        "context": _code_context(summary),
-        "controls": _controls(summary),
+                    "good": sum(bool(f.get("positive")) for f in F.items),
+                    "rasp": bool(signals) if signals or coverage["dart"]["ran"] else None, "rasp_signals": signals},
+        "endpoints": report_endpoints(summary.native_facts, summary.code_facts),
+        "context": context,
+        "controls": controls,
         "findings": F.items,
         "must_check": [{"id": f["id"], "title": f["title"], "steps": f["must_check"],
                         "cvss_if_open": f["cvss"]["score"]} for f in F.items if f.get("must_check")],
-        "scan_meta": report_coverage(summary, gitleaks=_gitleaks_status(summary, use_gitleaks=use_gitleaks)),
+        "scan_meta": coverage,
     }
 
 
@@ -492,7 +484,7 @@ def _check_ios_secrets() -> None:
     from ios.common import scan_text_with_rules
     aws, gkey = "AKIA" + "Z7Q3LPKW4RHN2XVD", "AIza" + "S" * 35
     sl = ScanSummary(platform="ios", target_path="l.ipa", is_flutter=True)
-    scan_text_with_rules(f"{aws} {gkey}", "App", load_patterns(), sl.findings, set(), is_binary_strings=True)
+    sl.findings.extend(scan_text_with_rules(f"{aws} {gkey}", "App", load_patterns(), set(), is_binary_strings=True))
     dumped = json.dumps(_report(sl))
     assert len(sl.findings) == 2 and aws not in dumped and gkey not in dumped, "NILAI SECRET iOS BOCOR"
 
@@ -539,6 +531,9 @@ def _selfcheck() -> None:
     assert rep2["target"]["flutter"] is False and rep2["summary"]["in_scope"] is True
     assert rep2["summary"]["score"] == compute_score(rep["findings"][:1], True)
     _selfcheck_ios_posture()
+    import render
+    from ios_controls_selfcheck import check_ios_controls
+    check_ios_controls(_report, render.render)
     print("ios_bridge selfcheck OK")
 
 

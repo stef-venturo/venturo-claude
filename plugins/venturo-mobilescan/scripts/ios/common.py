@@ -236,29 +236,6 @@ def extract_ascii_strings(data: bytes, min_len: int = 6) -> List[str]:
     return [m.group(0).decode("ascii", errors="ignore") for m in pattern.finditer(data)]
 
 
-HTTP_URL_RE = re.compile(
-    r"https?://(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]|\{[A-Za-z0-9_.-]+\})+",
-    re.I | re.ASCII,
-)
-
-
-def extract_urls(strings: Iterable[str], ignore_prefixes: Sequence[str] = ()) -> List[str]:
-    """Extract unique HTTP(S) URLs regardless of scheme capitalization."""
-    # A comma may be part of a path, or separate two URLs in a binary string.
-    separator = re.compile(r",(?=https?://)", re.I | re.ASCII)
-    seen: set[str] = set()
-    results: List[str] = []
-    for line in strings:
-        for match in HTTP_URL_RE.findall(separator.sub(" ", line) if "," in line else line):
-            url = match.rstrip(".,;:\"')]>")
-            if any(url.startswith(prefix) for prefix in ignore_prefixes):
-                continue
-            if url not in seen:
-                seen.add(url)
-                results.append(url)
-    return sorted(results)
-
-
 _URL_USERINFO_RE = re.compile(r"^(https?://)([^/@\s]+)@(.+)$")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
 SENSITIVE_KEY_NAME_RE = re.compile(
@@ -378,102 +355,68 @@ def extract_line_context(
     return ""
 
 
+def _http_evidence(lines: list[str], location: str, rules: dict):
+    from .network import cleartext_hosts
+
+    if location.endswith(".min.js") and lines and "for license information" in lines[0].lower():
+        return
+    ignored = tuple(prefix.lower() for prefix in rules.get("ignore_url_prefixes", []))
+    noise = ("xmlns", "namespaceuri=", "schemalocation", "<!doctype", "<!--",
+             "for license information", "@license", "<tika:link>")
+    for number, line in enumerate(lines, 1):
+        lower = line.lower()
+        if "http://" not in lower or any(marker in lower for marker in noise):
+            continue
+        for host in cleartext_hosts(line, ignored):
+            yield number, f"http://[{host}]" if ":" in host else f"http://{host}"
+
+
+_MAX_PATTERN_EVIDENCE = 120
+
+
+def _pattern_evidence(text: str, lines: list[str], rule: dict, secret: bool):
+    flags = re.MULTILINE if secret else re.MULTILINE | re.IGNORECASE
+    for match in re.finditer(rule["regex"], text, flags):
+        line_no = text.count("\n", 0, match.start()) + 1
+        if not secret:
+            yield line_no, match.group().strip()[:_MAX_PATTERN_EVIDENCE]
+            continue
+        line = lines[line_no - 1] if line_no <= len(lines) else ""
+        if rule["id"] == "SEC-PRIVATE-KEY" and ("<match " in line or "regex" in line.lower()):
+            continue
+        yield line_no, redact_secret(match.group(1) if match.lastindex else match.group())
+
+
 def scan_text_with_rules(
     text: str,
     location: str,
     rules: dict,
-    findings: List[Finding],
     seen_keys: set[tuple[str, str, str]],
     is_binary_strings: bool = False,
-) -> None:
-    """Apply declarative secret & weak-pattern rules from rules/patterns.json."""
-    text_lines = text.splitlines()
-
-    for rule in rules.get("secret_patterns", []):
-        regex = re.compile(rule["regex"], re.MULTILINE)
-        for match in regex.finditer(text):
-            raw = match.group(1) if match.lastindex else match.group(0)
-            line_no = text.count("\n", 0, match.start()) + 1
-            cur_line = text_lines[line_no - 1] if 1 <= line_no <= len(text_lines) else ""
-            if rule["id"] == "SEC-PRIVATE-KEY" and ("<match " in cur_line or "regex" in cur_line.lower()):
-                continue
-            masked = redact_secret(raw)
-            key = (rule["id"], location, masked)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            snippet = extract_line_context(
-                text_lines,
-                line_no,
-                radius=0 if is_binary_strings else 1,
-                mask_pairs=[(raw, masked)],
-                show_line_numbers=not is_binary_strings,
-            )
-            loc_str = location if is_binary_strings else f"{location}:{line_no}"
-            findings.append(
-                Finding(
+) -> Iterable[Finding]:
+    """Yield deduplicated findings without raw context lines, which may contain other secrets."""
+    lines = text.splitlines()
+    for group in ("secret_patterns", "insecure_patterns"):
+        for rule in rules.get(group, []):
+            if rule["id"] == "NET-CLEARTEXT-URL":
+                evidence = _http_evidence(lines, location, rules)
+            else:
+                evidence = _pattern_evidence(text, lines, rule, group == "secret_patterns")
+            for line_no, value in evidence:
+                key = (rule["id"], location, value)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                yield Finding(
                     rule_id=rule["id"],
                     title=rule["title"],
                     severity=rule["severity"],
                     masvs=rule["masvs"],
-                    location=loc_str,
+                    location=location if is_binary_strings else f"{location}:{line_no}",
                     description=rule["description"],
-                    evidence=masked,
+                    evidence=value,
                     recommendation=rule["recommendation"],
-                    code_snippet=snippet,
                 )
-            )
-
-    ignore_prefixes = tuple(rules.get("ignore_url_prefixes", []))
-    _cleartext_noise_markers = (
-        "xmlns",
-        "namespaceuri=",
-        "schemalocation",
-        "<!doctype",
-        "<!--",
-        "for license information",
-        "@license",
-        "<tika:link>",
-    )
-    has_license_banner = "for license information" in (text_lines[0].lower() if text_lines else "")
-    for rule in rules.get("insecure_patterns", []):
-        regex = re.compile(rule["regex"], re.IGNORECASE | re.MULTILINE)
-        for match in regex.finditer(text):
-            snippet_ev = match.group(0).strip()[:120]
-            line_no = text.count("\n", 0, match.start()) + 1
-            cur_line_low = (
-                text_lines[line_no - 1].lower() if 1 <= line_no <= len(text_lines) else ""
-            )
-            if rule["id"] == "NET-CLEARTEXT-URL" and (
-                any(snippet_ev.startswith(prefix) for prefix in ignore_prefixes)
-                or any(marker in cur_line_low for marker in _cleartext_noise_markers)
-                or (location.endswith(".min.js") and has_license_banner)
-            ):
-                continue
-            key = (rule["id"], location, snippet_ev)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            code_ctx = extract_line_context(
-                text_lines,
-                line_no,
-                radius=0 if is_binary_strings else 1,
-                show_line_numbers=not is_binary_strings,
-            )
-            loc_str = location if is_binary_strings else f"{location}:{line_no}"
-            findings.append(
-                Finding(
-                    rule_id=rule["id"],
-                    title=rule["title"],
-                    severity=rule["severity"],
-                    masvs=rule["masvs"],
-                    location=loc_str,
-                    description=rule["description"],
-                    evidence=snippet_ev,
-                    recommendation=rule["recommendation"],
-                    code_snippet=code_ctx,
-                )
-            )
 
 
 FIREBASE_RTDB_RE = re.compile(

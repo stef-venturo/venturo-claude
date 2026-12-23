@@ -7,17 +7,17 @@ from .macho_analyzer import MachOInfo
 _MIN_BINARY_STRING_LENGTH = 7
 
 
-def binary_strings(raw: bytes, macho: MachOInfo | None) -> list[str]:
-    strings = extract_ascii_strings(raw, min_len=_MIN_BINARY_STRING_LENGTH)
+def binary_strings(raw: bytes, macho: MachOInfo | None, *, min_length: int = _MIN_BINARY_STRING_LENGTH) -> list[str]:
+    strings = extract_ascii_strings(raw, min_len=min_length)
     if macho and macho.cstrings:
         seen = set(strings)
         for value in macho.cstrings:
-            if len(value) >= _MIN_BINARY_STRING_LENGTH and value not in seen:
+            if len(value) >= min_length and value not in seen:
                 strings.append(value)
                 seen.add(value)
     return strings
 
 
 def scan_binary_text(text: str, location: str, rules: dict, summary: ScanSummary, seen_keys: set) -> None:
-    scan_text_with_rules(text, location, rules, summary.findings, seen_keys, is_binary_strings=True)
+    summary.findings.extend(scan_text_with_rules(text, location, rules, seen_keys, is_binary_strings=True))
     scan_firebase_endpoints(text, location, summary.findings, seen_keys, is_binary_strings=True)

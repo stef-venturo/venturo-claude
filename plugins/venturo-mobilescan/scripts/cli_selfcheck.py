@@ -684,6 +684,7 @@ def _check_ios_dart_relative_paths(ipa: Path) -> None:
     assert report["context"]["level"] == "high", report["context"]
     html = cli.rnd.render(report)
     assert "pinning &amp; secure storage DIHARAPKAN" in html
+    assert report["endpoints"]["path_count"] == 2 and "2 jalur API" in html
     assert all(path not in out + html for path in relative_paths)
 
 
@@ -703,39 +704,25 @@ def _check_ios_dart_template_urls(ipa: Path) -> None:
         assert (report["context"]["level"] == "high") == auth, report["context"]
 
 
-def _check_ios_template_hosts(ipa: Path) -> None:
+def _scan_ios_host_fixture(ipa: Path, url: str, flutter: bool) -> tuple[str, dict, str]:
     main = _ios_binaries()["clear_main"]
-    for flutter in (False, True):
-        for host, auth in (
-            ("{tenant}.app.id", True),
-            ("api-{env}.app.id", True),
-            ("{env}-api.app.id", True),
-            ("api.{env}.app.id", True),
-            ("{tenant}.mixpanel.com", False),
-            ("api-{env}.mixpanel.com", False),
-            ("{tenant}.{domain}", False),
-        ):
-            url = f"https://{host}/auth/login"
-            binary = main + b"\0" + url.encode()
-            _write_ios_fixture(ipa, plistlib.dumps(IOS_INFO), main_bytes=main if flutter else binary,
-                               dart_bytes=binary if flutter else None, flutter=flutter)
-            code, out, err = _ios_invoke(ipa, "--no-gitleaks")
-            assert code == 0, err
-            report = json.loads(out)
-            assert report["endpoints"]["hosts"] == []
-            assert (report["context"]["level"] == "high") == auth, report["context"]
-            html = cli.rnd.render(report)
-            assert ("pinning &amp; secure storage DIHARAPKAN" in html) == auth
-            assert host not in out + html and "/auth/login" not in out + html
+    binary = main + b"\0" + url.encode()
+    _write_ios_fixture(ipa, plistlib.dumps(IOS_INFO), main_bytes=main if flutter else binary,
+                       dart_bytes=binary if flutter else None, flutter=flutter)
+    code, out, err = _ios_invoke(ipa, "--no-gitleaks")
+    assert code == 0, err
+    report = json.loads(out)
+    return out, report, cli.rnd.render(report)
 
 
 def _check_ios_mixed_bundle(ipa: Path) -> None:
     """Kode utama dan Dart dapat hidup bersama. Jangan bocorkan isi URL ke laporan."""
     bins = _ios_binaries()
     main = bins["clear_main"] + b"\0HTTPS://User:FixturePass@APP.fixture.dev/login?x=PrivateQuery"
-    main += b"\0https://api.fixture.dev\0https://developer.apple.com\0https://[invalid"
+    main += b"\0https://api.fixture.dev/api/native-only\0https://developer.apple.com\0https://[invalid"
     main += b"\0https://your-server.dev/login\0https://xxxx.fixture.dev/login\0https://bad.fixture.dev:bad/login"
-    _write_ios_fixture(ipa, plistlib.dumps(IOS_INFO), main_bytes=main, dart_bytes=bins["clear_dart"])
+    dart = bins["clear_dart"] + b"\0/login\0/api/v1/users"
+    _write_ios_fixture(ipa, plistlib.dumps(IOS_INFO), main_bytes=main, dart_bytes=dart)
     with zipfile.ZipFile(ipa, "a") as archive:
         for name in ("main.jsbundle", "Frameworks/React.framework/React", "capacitor.config.json",
                      "public/index.html", "www/cordova.js", "www/index.html"):
@@ -749,10 +736,13 @@ def _check_ios_mixed_bundle(ipa: Path) -> None:
     assert set(report["scan_meta"]["detection_only"]) == set(detected) - {"flutter"}
     assert report["scan_meta"]["dart"]["ran"] and report["scan_meta"]["macho"]["ran"]
     assert report["endpoints"]["hosts"] == ["api.fixture.dev", "app.fixture.dev"]
+    unique_paths = ("/login", "/api/native-only", "/api/v1/users")
+    assert report["endpoints"]["path_count"] == len(unique_paths)
+    assert report["endpoints"]["path_source"] == "native dan Dart"
     assert report["context"]["level"] == "high"
     html = cli.rnd.render(report)
     assert "Belum ada analisis khusus untuk React Native" in html
-    assert all(token not in out + html for token in ("FixturePass", "PrivateQuery", "/login?"))
+    assert all(token not in out + html for token in ("FixturePass", "PrivateQuery", *unique_paths))
 
 
 def _check_ios_component_evidence(ipa: Path) -> None:
@@ -776,12 +766,14 @@ def _check_ios_component_evidence(ipa: Path) -> None:
 
 
 def check_ios_cli() -> None:
+    from ios_hosts_selfcheck import check_ios_hosts
+
     with tempfile.TemporaryDirectory() as tmp:
         ipa = Path(tmp) / "fixture.ipa"
         _check_ios_sdk_urls(ipa)
         _check_ios_dart_relative_paths(ipa)
         _check_ios_dart_template_urls(ipa)
-        _check_ios_template_hosts(ipa)
+        check_ios_hosts(ipa, _scan_ios_host_fixture)
         _check_ios_url_schemes(ipa)
         _check_ios_mixed_bundle(ipa)
         _check_ios_component_evidence(ipa)

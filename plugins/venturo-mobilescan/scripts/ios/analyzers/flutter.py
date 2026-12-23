@@ -6,34 +6,24 @@ from itertools import chain
 from pathlib import Path
 
 from ..binary_text import binary_strings, scan_binary_text
-from ..common import HTTP_URL_RE, ScanSummary, detect_pii_logging_signals
+from ..common import ScanSummary, detect_pii_logging_signals
 from ..macho_analyzer import analyze_macho_binary
 from ..technologies import APP_BINARY
-from .native import backend_urls
+from ..network import network_facts
 
 FRAMEWORKS = frozenset({"Flutter.framework", "App.framework"})
+_PINNING_API = re.compile(r"\b(?:enableCertificatePinning|setPinnedCertificates|setPinnedPublicKeys)\b")
 _MAX_SIGNAL_LENGTH = 120
 _MAX_FLUTTER_SIGNALS = 40
 
 
 def _dart_facts(text: str, lines: list[str]) -> dict:
-    from facts import MAX_HOSTS, _HOST_BLOCK, _facts_from_text, _network_facts
+    from facts import _facts_from_text
 
-    # Keep all non-network signals, including bucket names inside Firebase URLs.
+    # Preserve non-network signals, including bucket names inside Firebase URLs.
     facts = _facts_from_text(text)
-    hosts = set()
-    paths = []
-    for host, path in backend_urls(lines):
-        if any(blocked in host for blocked in _HOST_BLOCK):
-            continue
-        if "{" not in host:
-            hosts.add(host)
-        paths.append(path)
-    # Keep standalone Dart paths and add back only paths from accepted hosts.
-    relative_text = HTTP_URL_RE.sub(" ", text)
-    network = _network_facts("\n".join([relative_text, *paths]))
-    facts.update(hosts=sorted(hosts)[:MAX_HOSTS], endpoints=network["endpoints"],
-                 endpoint_count=network["endpoint_count"])
+    facts.update(network_facts(lines, relative=True))
+    facts["pinning_api"] = bool(_PINNING_API.search(text))
     return facts
 
 
@@ -51,9 +41,11 @@ def scan_dart(app_dir: Path, summary: ScanSummary, rules: dict, seen_keys: set) 
         return []
 
     summary.tools_used.append("macho-dart-string-scanner (built-in)")
-    lines = binary_strings(raw, macho)
+    lines = binary_strings(raw, macho, min_length=len("/auth"))
     del raw
     summary.metadata["dart_strings_read"] = bool(lines)
+    if not lines:
+        return []
     text = "\n".join(lines)
     summary.code_facts = _dart_facts(text, lines)
     scan_binary_text(text, APP_BINARY, rules, summary, seen_keys)

@@ -257,10 +257,15 @@ def _endpoints_block(data):
     host_html = "".join(f'<span class="ep-host">{esc(h)}</span>' for h in hosts) \
         or '<span class="muted">tak terdeteksi (mungkin di konfigurasi/runtime)</span>'
     ios = data.get("target", {}).get("platform") == "ios"
-    path_note = "" if ios else (
-        f'<p class="lede">{n} jalur API terbaca dari APK. Daftarnya sengaja '
-        'tidak ditampilkan: laporan ini bisa beredar, dan daftar jalur = peta untuk penyerang. '
-        'Keamanan API harus dijaga di server (otorisasi per user), bukan dengan menyembunyikan alamat.</p>')
+    if ios:
+        source = esc(ep.get("path_source", "aplikasi"))
+        path_note = (f'<p class="lede">{esc(str(n))} jalur API terbaca dari kode {source} di IPA. '
+                     'Rincian jalur disembunyikan.</p>') if n else ""
+    else:
+        path_note = (
+            f'<p class="lede">{n} jalur API terbaca dari APK. Daftarnya sengaja '
+            'tidak ditampilkan: laporan ini bisa beredar, dan daftar jalur = peta untuk penyerang. '
+            'Keamanan API harus dijaga di server (otorisasi per user), bukan dengan menyembunyikan alamat.</p>')
     return ('<section class="endpoints" aria-labelledby="h-ep"><h2 id="h-ep">Server backend</h2>'
             f'<p>Host: {host_html}</p>{path_note}</section>')
 

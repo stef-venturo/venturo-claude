@@ -77,7 +77,7 @@ Swift/Objective-C, logika khusus setiap framework, perilaku runtime, atau sisi s
   paket, seperti React Native, Capacitor, dan Cordova. Logika JavaScript, bytecode
   Hermes, dan alur WebView belum dianalisis secara khusus.
 - `scan_meta.plist_warnings` adalah daftar pesan yang muncul hanya jika ada entri
-  `CFBundleURLTypes` atau `CFBundleURLSchemes` dengan format yang salah. Pemindaian
+  `CFBundleURLTypes`, `CFBundleURLSchemes` atau konfigurasi ATS dengan format yang salah. Pemindaian
   tetap berjalan untuk entri valid. Bagian **Cakupan dan batasan** di HTML menampilkan
   nama field yang bermasalah tanpa nilainya. Peringatan ini tidak mengurangi skor.
   Info.plist yang hilang atau tidak dapat dibaca tetap menghasilkan exit `2`.
@@ -89,6 +89,26 @@ Swift/Objective-C, logika khusus setiap framework, perilaku runtime, atau sisi s
   lokasi, kontak, dan kesehatan menjadi dasar perkiraan sensitivitas. Referensi
   Keychain dicatat sebagai indikasi. Atribut penyimpanan aktual tetap perlu diperiksa.
   Informasi ini tidak menambah atau mengurangi skor.
+- `endpoints.path_count` menghitung jalur API unik dari URL backend biner utama
+  dan Dart, termasuk jalur relatif Dart. Jalur yang sama dihitung sekali.
+  `path_source` menunjukkan sumbernya. Hanya host dan jumlah jalur yang ditampilkan.
+  Alamat IP dinormalisasi. Port tidak valid, alamat loopback dan alamat tak ditentukan
+  dilewati. Referensi HTTP diperiksa juga untuk IPv4 dan IPv6.
+- Sensitivitas menggunakan segmen autentikasi utuh dari seluruh jalur yang diterima.
+  Checklist menandai kontrol relevan sesuai sensitivitas. Pin ATS atau referensi
+  API pinning Dart menunjukkan konfigurasi atau indikasi yang perlu diuji saat runtime.
+  Nama kelas error saja tidak membuktikan pinning. Jika format ATS rusak, laporan
+  menandai status tak pasti kecuali ada bukti pelonggaran ATS yang valid.
+- `summary.rasp` bernilai null saat cakupan Dart terbatas tanpa sinyal, false
+  saat pemeriksaan Dart lengkap tanpa sinyal, dan true saat ada sinyal.
+  Efektivitasnya perlu diuji saat runtime. Entitlement debugging yang dinonaktifkan
+  dicatat sebagai postur baik tanpa bonus skor.
+- **SwiftPM (opsional, terpisah dari skor IPA)** — Jalankan
+  `"$MOBILESCAN_PY" scripts/ios/swift_dependencies.py /path/Package.resolved`.
+  Memerlukan OSV-Scanner v2 di PATH dan [database SwiftURL offline](https://google.github.io/osv-scanner/usage/offline-mode/)
+  yang sudah disiapkan. Tidak ada unduhan otomatis. JSON hanya mencakup paket SwiftURL
+  yang dikenali. Exit 0 berarti tidak ada kecocokan, 1 ada advisory, 2 pemeriksaan gagal.
+  CocoaPods dan dependensi yang tidak tercatat di lockfile tidak tercakup.
 - Untuk berkas `.env` di IPA, `rule_id` tetap `FLUTTER-ENV-FILE` pada Flutter dan
   menjadi `IOS-ENV-FILE` pada paket lain. Gunakan `id` untuk mencocokkan riwayat.
   Kedua nama aturan memakai penilaian yang sama.

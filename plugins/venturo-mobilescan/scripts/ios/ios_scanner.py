@@ -153,7 +153,9 @@ def _check_entitlements(
     summary.metadata["entitlements_read"] = entitlements is not None
     if entitlements is None:
         return
-    summary.metadata["debuggable"] = entitlements.get("get-task-allow") is True
+    debug = entitlements.get("get-task-allow", False)
+    if isinstance(debug, bool):
+        summary.metadata["debuggable"] = debug
 
     if entitlements.get("get-task-allow") is True:
         summary.findings.append(
@@ -300,7 +302,7 @@ class _IPAScan:
                 staged_file.parent.mkdir(parents=True, exist_ok=True)
                 staged_file.write_text(text, encoding="utf-8", errors="ignore")
 
-            scan_text_with_rules(text, rel, self.rules, self.summary.findings, self.seen_keys)
+            self.summary.findings.extend(scan_text_with_rules(text, rel, self.rules, self.seen_keys))
             scan_firebase_endpoints(text, rel, self.summary.findings, self.seen_keys)
 
     def record_env(self, fpath: Path, rel: str) -> None:

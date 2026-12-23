@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from .ats import read_ats
 from .common import Finding, ScanSummary, ats_global_loads_ignored, format_app_version, safe_scheme, safe_version
 
 _MIN_IOS_MAJOR = 13
@@ -59,7 +60,7 @@ def analyze(info: dict, summary: ScanSummary) -> None:
             )
         )
 
-    _check_ats(info.get("NSAppTransportSecurity"), summary)
+    _check_ats(read_ats(info, summary), summary)
     _check_file_sharing(info, summary)
     _check_url_schemes(info, summary)
     summary.metadata["privacy_usage_keys"] = sorted(
@@ -67,10 +68,7 @@ def analyze(info: dict, summary: ScanSummary) -> None:
     )
 
 
-def _check_ats(ats: object, summary: ScanSummary) -> None:
-    summary.metadata["ats"] = ats if isinstance(ats, dict) else {}
-    if not isinstance(ats, dict):
-        return
+def _check_ats(ats: dict, summary: ScanSummary) -> None:
     if ats.get("NSAllowsArbitraryLoads") is True:
         ignored = ats_global_loads_ignored(ats)
         summary.findings.append(
@@ -196,9 +194,8 @@ def _check_url_schemes(info: dict, summary: ScanSummary) -> None:
     schemes, invalid = _url_schemes(info)
     summary.metadata["url_schemes"] = schemes
     if invalid:
-        summary.metadata["plist_warnings"] = [
-            f"Entri {key} dengan format tidak valid dilewati." for key in invalid
-        ]
+        summary.metadata.setdefault("plist_warnings", []).extend(
+            f"Entri {key} dengan format tidak valid dilewati." for key in invalid)
     if schemes:
         preview = schemes[:_MAX_EVIDENCE_ITEMS]
         scheme_lines = "\n".join(f"      <string>{s}</string>" for s in preview)

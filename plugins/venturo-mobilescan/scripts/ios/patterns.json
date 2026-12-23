@@ -97,7 +97,6 @@
       "title": "URL HTTP Non-TLS (Cleartext) Terdeteksi",
       "severity": "MEDIUM",
       "masvs": "MASVS-NETWORK",
-      "regex": "http://(?!schemas\\.android\\.com|www\\.w3\\.org|localhost|127\\.0\\.0\\.1|10\\.0\\.2\\.2)[A-Za-z0-9.-]+\\.[A-Za-z]{2,}[^\\s\"'<>]*",
       "description": "Ditemukan URL berbasis HTTP tanpa TLS yang berisiko disadap atau dimodifikasi (MitM).",
       "recommendation": "Migrasikan seluruh endpoint API/aset ke HTTPS."
     }
