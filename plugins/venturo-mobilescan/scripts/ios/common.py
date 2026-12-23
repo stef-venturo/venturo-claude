@@ -110,6 +110,9 @@ KNOWN_SECRET_PREFIX = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}|gh[
                                  r"|AIza[\w-]{30,}|xox[baprs]-[\w-]{10,}|sb_(?:secret|publishable)_[\w-]{10,}|eyJ[\w-]{10,}")
 
 
+AWS_KEY_RX = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}")   # 16 huruf A-Z / 2-7: bisa tanpa angka
+
+
 def looks_random(text: str) -> bool:
     """Ada deretan 12+ karakter huruf+angka bercampur (bentuk key/token), walau dipisah `_`/`-`.
     Istilah teknis yang dikenal (KNOWN_TERMS) dibuang dulu supaya nama algoritma tak dianggap key."""
@@ -138,7 +141,7 @@ GHSA_RX = re.compile(r"(?i)GHSA(-[a-z0-9]{4}){3}")   # ID advisory (juga di URL 
 JCA_WORDS = re.compile(r"(?i)rsa|ecb|oaep|with|sha|and|mgf\d|padding|pbkdf2|hmac|aes|gcm|cbc|pkcs\d|no|des|pbe|\d+|[_-]")
 # label host / nama file: diikuti `.domain` atau `.ext` lalu batas (bukan segmen JWT `xxx.eyJ...`)
 # hanya TLD / ekstensi dari daftar tetap: `token.toString()`, `x.length;`, `key.Then` tetap disaring
-_TLD = r"com|net|org|io|id|dev|app|co|cloud|me|ai|xyz|info|biz|us|uk|sg|my|jp|cn|in|de|fr|br|au|ru|edu|gov"
+_TLD = r"com|net|org|io|id|dev|app|co|cloud|me|ai|xyz|info|biz|pro|us|uk|sg|my|jp|cn|in|de|fr|br|au|ru|edu|gov"
 _EXT = r"json|xml|plist|dart|kt|java|swift|m|h|gradle|kts|yaml|yml|properties|txt|env|js|html|so|dex|arsc|png|jpg"
 HOST_OR_FILE_NEXT = re.compile(rf"\.(?:(?:[A-Za-z0-9-]+\.)*(?:{_TLD})(?=$|[/:\s\"')<>,;])|(?:{_EXT})(?=$|[:\s\"')<>,;]))")
 
@@ -148,21 +151,34 @@ def _public_token(text: str, m) -> bool:
     return bool(GHSA_RX.fullmatch(tok) or not JCA_WORDS.sub("", tok) or HOST_OR_FILE_NEXT.match(text, m.end()))
 
 
+def _shown(text: str, m) -> bool:
+    """True = token `m` (deretan 12+ karakter di `text`) boleh tampil apa adanya di laporan."""
+    tok = m.group(0)
+    # awalan key dikenal = bentuk key: disamarkan juga sebagai nama file/host. AWS (format tetap) selalu; awalan
+    # lain hanya bila berisi angka (`eyJsonParser.dart`, `sk_test_runner_helper.dart` = nama biasa).
+    if AWS_KEY_RX.search(tok) or any(re.search(r"\d", k.group(0)) for k in KNOWN_SECRET_PREFIX.finditer(tok)):
+        return False
+    return not looks_random(tok) or _public_token(text, m)
+
+
 def mask_random(text: str) -> str:
     """Jaring pengaman terakhir: deretan berbentuk key/token (huruf+angka bercampur, 12+) disembunyikan,
-    kecuali bentuk publik yang dikenal: ID GHSA, nama algoritma, label host, dan nama file."""
-    return re.sub(r"[A-Za-z0-9_-]{12,}",
-                  lambda m: m.group(0) if not looks_random(m.group(0)) or _public_token(text, m) else "(disembunyikan)",
-                  text)
+    kecuali bentuk publik yang dikenal: ID GHSA, nama algoritma, label host, dan nama file. Awalan key yang
+    dikenal selalu disembunyikan, termasuk di path dan nama file (`assets/AKIA....json`)."""
+    return re.sub(r"[A-Za-z0-9_-]{12,}", lambda m: m.group(0) if _shown(text, m) else "(disembunyikan)", text)
 
 
-def public(x, key: str | None = None, drop_hash: bool = False):
+INTERNAL_KEYS = frozenset({"SecretHash", "legacy_id"})   # dipakai di dalam program, tak ditulis ke JSON
+
+
+def public(x, key: str | None = None, drop_internal: bool = False):
     """Salinan laporan yang aman ditulis/dibaca: semua teks lewat mask_random (kecuali KEEP_RAW).
-    drop_hash=True juga membuang SecretHash (untuk JSON; HTML masih butuh hash untuk ID)."""
+    drop_internal=True juga membuang INTERNAL_KEYS (untuk JSON; HTML masih butuh hash untuk ID;
+    legacy_id hanya untuk memetakan riwayat)."""
     if isinstance(x, dict):
-        return {k: public(v, k, drop_hash) for k, v in x.items() if not (drop_hash and k == "SecretHash")}
+        return {k: public(v, k, drop_internal) for k, v in x.items() if not (drop_internal and k in INTERNAL_KEYS)}
     if isinstance(x, list):
-        return [public(v, key, drop_hash) for v in x]
+        return [public(v, key, drop_internal) for v in x]
     return mask_random(x) if isinstance(x, str) and key not in KEEP_RAW else x
 
 

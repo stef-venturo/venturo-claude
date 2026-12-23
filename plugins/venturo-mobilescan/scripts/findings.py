@@ -56,6 +56,15 @@ class Findings:
         f.update(extra)
         self.items.append(f)
 
+    def add_with_legacy(self, *args, legacy_content=None, **kw) -> None:
+        """add() untuk temuan yang ID-nya ikut nilai secret. legacy_content = content menurut rumus ID lama
+        (facts.legacy_secret_contents); bila beda, ID lamanya dicatat (legacy_id) supaya riwayat memetakannya
+        ke ID baru (history.record), bukan beres + baru."""
+        self.add(*args, **kw)
+        f = self.items[-1]
+        if legacy_content and legacy_content != kw.get("content"):
+            f["legacy_id"] = stable_id("F", f["category"], f["location"], f["title"], legacy_content)
+
 
 def _cvss_for(rule_id: str, severity: str) -> dict:
     """Lampirkan vektor CVSS. Severity wajib sama dengan pita skornya (kecuali aturan bersyarat,

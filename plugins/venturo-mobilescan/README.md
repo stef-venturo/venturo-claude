@@ -161,7 +161,10 @@ beres: secret dari scan sebelumnya tetap `[ ] belum` dengan catatan "belum dicek
 Tanda berlaku untuk satu app; kalau ID yang sama ada di beberapa app, tambahkan `--app <nama app>`.
 Tanda pada secret menempel ke nilai secret-nya (hash bergaram, nilai aslinya tidak pernah dibaca), bukan
 ke nomor baris: secret yang dirotasi atau diganti muncul lagi sebagai temuan baru. Garamnya per laptop
-(`~/.venturo/mobilescan-history/secret-salt`), jadi ID secret berbeda antar laptop. Tanda pada secret
+(`~/.venturo/mobilescan-history/secret-salt`), jadi ID secret berbeda antar laptop. Key PEM dikenali dari isinya, bukan
+header-nya; key PEM yang tak terbaca utuh (terpotong di biner) tidak bisa ditandai dicek aman. Setelah update
+dari versi di bawah 0.8.1, secret tertanam di biner yang memuat key PEM atau lebih dari 5 key sejenis mendapat
+ID baru: temuannya tidak tercatat beres, tapi tandanya perlu diulang sekali. Tanda pada secret
 perlu diulang kalau file garam itu terhapus, atau kalau gitleaks di-update dan aturan yang mendeteksi
 secret itu berganti nama. Kalau gitleaks tidak jalan (tidak terpasang / terlalu lama), secret dari scan
 sebelumnya ditandai "belum dicek ulang", bukan beres.

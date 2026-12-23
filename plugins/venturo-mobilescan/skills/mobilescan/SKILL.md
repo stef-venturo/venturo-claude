@@ -397,6 +397,9 @@ ID, tapi secret yang dirotasi atau diganti (mis. key dev jadi key prod dengan na
 temuan baru dan tanda dicek aman lama tidak ikut. ID berakhiran `-2`, `-3` = temuan kembar yang hanya
 dibedakan urutan (mis. di APK, nilai secret sama persis dua kali di satu file); tidak bisa ditandai dicek
 aman. Di scan source, nilai sama di satu file (dan di commit mana pun) digabung jadi satu temuan.
+Temuan dengan `no_mark: true` (key PEM yang isinya tak terbaca utuh di biner) juga tidak bisa ditandai
+dicek aman. Daftar key di `detail` paling banyak 5 per jenis dan 10 total (sisanya "... dan N lainnya");
+jumlah di `evidence` dan ID temuan memakai semua key.
 `previous` kosong = scan pertama untuk app ini di laptop ini; jangan menyebutnya "tidak berubah".
 Kalau user bilang sebuah temuan sudah dicek dan aman (mis. izin kamera memang dibutuhkan), tandai dengan
 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/history.py" --cek <ID> --app <app yang dibahas> "<alasan dari user>"`. Hanya atas kata user,

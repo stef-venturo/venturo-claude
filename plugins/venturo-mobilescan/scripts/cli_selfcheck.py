@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import cli
+import secret_selfcheck
 from findings import HIGH_FLOOR
 
 IOS_LIMITED_EXIT = 3
@@ -135,6 +136,7 @@ def run_selfcheck(ap: argparse.ArgumentParser) -> int:
     history._selfcheck()
     history._selfcheck_unchecked()
     history._selfcheck_moved()
+    secret_selfcheck.run()
     _check_remember()
     _check_cli_helpers(ap)
     _check_source_no_gitleaks()

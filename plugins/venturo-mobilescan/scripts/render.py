@@ -61,9 +61,9 @@ def _cvss_line(cv):
     """Skor CVSS + vektor + dasar penilaian. Aturan bersyarat = peringatan, bukan skor temuan."""
     if not cv:
         return ""
-    head = (f'<b>Peringatan:</b> bila aturan aksesnya ternyata terbuka, skornya CVSS {cv["score"]} '
+    head = (f'<b>Peringatan:</b> bila aturan aksesnya ternyata terbuka, skornya CVSS {esc(cv["score"])} '
             f'({esc(SEV_LABEL.get(cv["band"], cv["band"]))}).' if cv.get("conditional")
-            else f'<b>{_cvss_label(cv.get("vector"))} {cv["score"]}</b> ({esc(SEV_LABEL.get(cv["band"], cv["band"]))}).')
+            else f'<b>{_cvss_label(cv.get("vector"))} {esc(cv["score"])}</b> ({esc(SEV_LABEL.get(cv["band"], cv["band"]))}).')
     return (f'<p class="cvss{" warn" if cv.get("conditional") else ""}">{head} {esc(cv.get("basis", ""))}'
             f'<br><code>{esc(cv["vector"])}</code></p>')
 
@@ -199,7 +199,7 @@ def _exec_summary(view, counts, context, controls):
     if lvl == "unknown":
         parts.append("Sensitivitas data belum dapat diperkirakan dari IPA.")
     else:
-        parts.append(f"Data yang dipegang diperkirakan bersensitivitas {SENS_LABEL.get(lvl, lvl).lower()}.")
+        parts.append(f"Data yang dipegang diperkirakan bersensitivitas {esc(SENS_LABEL.get(lvl, lvl).lower())}.")
     if any(c.get("id") == "rasp" and c.get("state") == "present" for c in controls):
         parts.append("App memakai proteksi runtime (RASP/anti-tamper): tahan terhadap root, "
                      "debugger, dan alat instrumentasi.")
@@ -218,7 +218,7 @@ def _sensitivity_block(context):
             "low": "Kontrol berat (mis. certificate pinning) opsional untuk app ini."}.get(lvl, "")
     badge_cls = lvl if lvl in SENS_LABEL else "unknown"
     return (f'<div class="sens"><span class="sens-lbl">Sensitivitas data (perkiraan statis)</span>'
-            f'<span class="sens-badge sens-b-{badge_cls}">{SENS_LABEL.get(lvl, "Belum dinilai")}</span></div>'
+            f'<span class="sens-badge sens-b-{badge_cls}">{esc(SENS_LABEL.get(lvl, "Belum dinilai"))}</span></div>'
             f'<div class="sigs">{chips}</div><p class="sens-note">{esc(note)}</p>')
 
 

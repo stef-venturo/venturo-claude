@@ -154,7 +154,9 @@ def remember(kind: str, report: dict, items: list[dict], who: tuple[str | None, 
     e = history.entry(kind, app or name or "app", name, (report.get("summary") or {}).get("score"), items, str(where))
     report["previous_scan"] = history.record({**e, "gitleaks_skipped": gitleaks_skipped(report),
                                               "gitleaks_ids": [x["id"] for x in items if history.is_gitleaks(x)],
-                                              "moved_ids": _moved_ids(kind, report)})
+                                              "moved_ids": _moved_ids(kind, report),
+                                              "legacy_ids": {x["id"]: x["legacy_id"] for x in items if x.get("legacy_id")},
+                                              "no_mark_ids": [x["id"] for x in items if x.get("no_mark")]})
     return report["previous_scan"]
 
 
@@ -372,7 +374,7 @@ def _gradle_project(repo: Path):
 def to_json(data) -> str:
     """Satu-satunya jalan laporan/riwayat jadi teks JSON."""
     # tanpa SecretHash (cukup untuk ID di dalam program) + jaring pengaman teks berbentuk key/token
-    return json.dumps(public(data, drop_hash=True), indent=1, ensure_ascii=False)
+    return json.dumps(public(data, drop_internal=True), indent=1, ensure_ascii=False)
 
 
 def write_report(data: dict, html: str | None, stem: Path, fmt: str, stdout: bool) -> None:
@@ -480,10 +482,13 @@ def print_combined_summary(comb: dict) -> None:
 def outside_app_line(src: dict) -> str | None:
     """Monorepo: ringkasan temuan di luar folder app (tidak masuk daftar temuan app, tidak ikut APK)."""
     import merge
+    import render_source
     out = src.get("outside_app")
     if not out:
         return None
     secrets = f"{len(merge.secret_items(out))} secret" if "history" in out else "secret tidak dicek"
+    if render_source.outside_history_cut(src):
+        secrets += " (riwayat git terpotong: clone dangkal, commit lama tidak dicek)"
     return (f"  di luar folder app {public(out['app_dir'])} (tidak dihitung, tidak ikut APK): "
             f"{secrets}, {len(out.get('credential_files') or [])} file kredensial")
 

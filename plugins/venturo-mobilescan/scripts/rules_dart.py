@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from facts import LOOPBACK_HOSTS, WEBVIEW_PLUGINS
+from facts import LOOPBACK_HOSTS, MAX_DART_KEYS, WEBVIEW_PLUGINS, first_per_type, shown_secrets
 from findings import Findings, host_only
 from firebase_guidance import MUST_CHECK_FIREBASE_DB, MUST_CHECK_FIREBASE_STORAGE
 from gitleaks_run import values_content
@@ -46,10 +46,16 @@ def _masked_of(keys: list[dict], kind: str) -> list[str]:
     return [k["masked"] for k in keys if k["kind"] == kind]
 
 
+def more_line(total: int, shown: int) -> list[str]:
+    """Baris penutup bila daftar dipotong: sisanya tetap dihitung (dan ikut ID temuan)."""
+    return [f"... dan {total - shown} lainnya"] if total > shown else []
+
+
 def _key_detail(keys: list[dict], kind: str) -> str:
-    """Satu baris per key jenis `kind`: tipe, role (bila ada), nilai tersamar."""
-    return "\n".join(f"{k['type']}" + (f" role={k['role']}" if k["role"] else "") + f": {k['masked']}"
-                     for k in keys if k["kind"] == kind)
+    """Satu baris per key jenis `kind` (paling banyak 5 per tipe): tipe, role (bila ada), nilai tersamar."""
+    shown = [k for k in first_per_type(keys) if k["kind"] == kind]
+    lines = [f"{k['type']}" + (f" role={k['role']}" if k["role"] else "") + f": {k['masked']}" for k in shown]
+    return "\n".join(lines + more_line(sum(k["kind"] == kind for k in keys), len(shown)))
 
 
 def _content(keys: list[dict], kind: str) -> str | None:
@@ -57,43 +63,48 @@ def _content(keys: list[dict], kind: str) -> str | None:
     return values_content(k.get("digest") for k in keys if k["kind"] == kind)
 
 
-def _backend_key_findings(keys: list[dict], src: str, F: Findings, loc: str = "libapp.so (Dart/biner)") -> None:
+def _backend_key_findings(keys: list[dict], src: str, F: Findings, loc: str = "libapp.so (Dart/biner)",
+                          legacy: dict | None = None) -> None:
     """Key Supabase/JWT di snapshot Dart. Severity menurut jenis key, BUKAN sekadar ada:
     anon/publishable memang dirancang tertanam di klien (high = alarm palsu), tapi RLS wajib dicek (medium)."""
     secret, public, token = _masked_of(keys, "secret"), _masked_of(keys, "public"), _masked_of(keys, "token")
+    shown = first_per_type(keys)
+    old = legacy or {}
     if secret:
-        F.add(src, "critical", "suspected", "MSTG-STORAGE-1",
+        F.add_with_legacy(src, "critical", "suspected", "MSTG-STORAGE-1",
               "Key admin backend (Supabase secret/service_role) tertanam di APK",
               loc, f"{len(secret)} key admin",
               "Cabut & rotasi key ini sekarang. Key admin hanya boleh di server/Edge Function, klien pakai anon/publishable.",
               cwe="CWE-798", tags=["secret"], cvss="ADMIN_KEY", content=_content(keys, "secret"),
+              legacy_content=old.get("backend_secret"),
               why=("Severity critical (suspected): sb_secret_ / JWT role=service_role melewati RLS, jadi pemegangnya punya akses penuh ke database proyek. "
                   "Bukan high: key bisa diambil siapa pun lewat internet tanpa syarat dan memberi baca, ubah, hapus seluruh data, jadi semua faktor CVSS di titik terburuk. "
                   "Tetap suspected karena statik tidak bisa memastikan key masih aktif."),
               impact="Siapa pun yang mengunduh APK bisa membaca, mengubah, atau menghapus SEMUA data di database Supabase.",
-              detail=_key_detail(keys, "secret"), highlight=secret)
+              detail=_key_detail(keys, "secret"), highlight=_masked_of(shown, "secret"))
     if token:
-        F.add(src, "medium", "suspected", "MSTG-STORAGE-1",
+        F.add_with_legacy(src, "medium", "suspected", "MSTG-STORAGE-1",
               "Token JWT tertanam di APK (peran tidak dikenal)",
               loc, f"{len(token)} JWT tanpa role anon/service_role",
               "Cek token ini dipakai untuk apa. Token akses jangan di-hardcode; ambil dari login/backend saat runtime.",
               cwe="CWE-798", tags=["secret"], cvss="JWT_TOKEN", content=_content(keys, "token"),
+              legacy_content=old.get("backend_token"),
               why=("Severity medium (suspected): JWT yang di-hardcode bisa jadi token akses berumur panjang. "
                   "Bukan high: perannya tidak dikenal dan masa berlakunya tidak terlihat statik (bisa token uji yang sudah kedaluwarsa). "
                   "Bukan low: kalau masih berlaku, siapa pun yang punya APK bisa memakai akses yang sama."),
               impact="Bila token masih berlaku, siapa pun bisa memakai akses yang sama dengan app ini ke API terkait.",
-              detail=_key_detail(keys, "token"), highlight=token)
+              detail=_key_detail(keys, "token"), highlight=_masked_of(shown, "token"))
     if public:
-        F.add(src, "medium", "needs-dynamic", "MSTG-STORAGE-1",
+        F.add_with_legacy(src, "medium", "needs-dynamic", "MSTG-STORAGE-1",
               "Supabase dipakai (key publik di APK): WAJIB cek RLS",
               loc, f"{len(public)} key publik",
               "Pastikan Row Level Security aktif di SEMUA tabel dan policy-nya membatasi per user.",
               cwe="CWE-284", tags=["config"],
               why=ACCESS_RULES_WHY.format(svc="database Supabase", rules="RLS (Row Level Security)"), cvss="ACCESS_RULES",
-              content=_content(keys, "public"),
+              content=_content(keys, "public"), legacy_content=old.get("backend_public"),
               must_check=MUST_CHECK_SUPABASE,
               impact="Bila ada tabel tanpa RLS, siapa pun yang memegang key ini bisa membaca/mengubah tabel tersebut.",
-              detail=_key_detail(keys, "public"), highlight=public)
+              detail=_key_detail(keys, "public"), highlight=_masked_of(shown, "public"))
 
 
 def firebase_db_finding(facts: dict, re_facts: dict, F: Findings, src: str | None = None,
@@ -245,16 +256,17 @@ def firebase_storage_finding(re_facts: dict, F: Findings, src: str = SRC_DART, l
 def dart_google_key_finding(facts: dict, re_facts: dict, F: Findings) -> None:
     dart_keys = re_facts.get("dart_api_keys", [])
     if dart_keys and "google_api_key" not in facts.get("res_keys", []):
-        masked = [f"key AIza #{i} (nilai disembunyikan, {len(k)} karakter)" for i, k in enumerate(dart_keys, 1)]
-        F.add(SRC_DART, "medium", "suspected", "MSTG-PLATFORM-1", "API key Google tertanam di snapshot Dart — tak terbukti dibatasi",
+        masked = [f"key AIza #{i} (nilai disembunyikan, {len(k)} karakter)" for i, k in enumerate(dart_keys[:MAX_DART_KEYS], 1)]
+        F.add_with_legacy(SRC_DART, "medium", "suspected", "MSTG-PLATFORM-1", "API key Google tertanam di snapshot Dart — tak terbukti dibatasi",
               "libapp.so (Dart)", f"{len(dart_keys)} key AIza… di object pool (tak terlihat di resources)",
               "Batasi API key (Application+API restrictions di Google Cloud).", cwe="CWE-312", tags=["config"],
               cvss="GOOGLE_KEY", content=values_content(re_facts.get("dart_api_key_digests") or []),
+              legacy_content=(re_facts.get("legacy_contents") or {}).get("dart_keys"),
               why=("Severity medium (suspected): key Google tertanam di kode Dart dan tidak terbukti dibatasi. "
                   "Bukan high: key ini tidak membuka data dengan sendirinya, data tetap dijaga Rules. "
                   "Bukan low: tanpa batasan paket/SHA-1 bisa dipakai dari luar (kuota/biaya), dan sering lolos review karena terkubur di libapp.so."),
               impact="Tanpa batasan paket+SHA, key ini bisa dipakai orang lain dari app/skrip mereka — membebani kuota atau menyalahgunakan layanan Google atas nama proyek ini (bisa jadi biaya).",
-              detail="\n".join(masked),
+              detail="\n".join(masked + more_line(len(dart_keys), len(masked))),
               highlight=masked)
 
 
@@ -263,14 +275,15 @@ def embedded_secret_finding(re_facts: dict, F: Findings) -> None:
     # melewati biner .so jadi ini kelewat total walau nilainya ada di snapshot Dart.
     secs = re_facts.get("embedded_secrets") or []
     if secs:
-        masked_s = [f"{s['type']} #{i} (nilai disembunyikan, {len(s['match'])} karakter)" for i, s in enumerate(secs, 1)]
+        masked_s = embedded_masked(secs)
         types = sorted({s["type"] for s in secs})
-        F.add(SRC_DART, "critical", "suspected", "MSTG-STORAGE-1",
+        F.add_with_legacy(SRC_DART, "critical", "suspected", "MSTG-STORAGE-1",
               "Secret/kredensial tertanam di snapshot Dart (libapp.so)",
               "libapp.so (Dart/biner)", f"{len(secs)} secret: {', '.join(types)}",
               "Cabut & rotasi secret yang bocor; jangan hardcode di klien — pakai backend / secret manager.",
               cwe="CWE-798", tags=["secret"], cvss="EMBEDDED_SECRET",
               content=values_content(s.get("digest") for s in secs),
+              legacy_content=(re_facts.get("legacy_contents") or {}).get("embedded"), **embedded_no_mark(secs),
               why=("Severity critical (suspected): pola secret berketepatan tinggi (AWS/GitHub/Stripe/PEM, prefiks khas) ada di libapp.so (CVSS 9.3). "
                   "Bukan high: pola ini jarang salah, siapa pun bisa mengambilnya tanpa syarat, dan nilainya memberi akses penuh ke cloud/repo/pembayaran. "
                   "Tetap suspected karena statik tidak bisa memastikan key masih aktif."),
@@ -278,6 +291,24 @@ def embedded_secret_finding(re_facts: dict, F: Findings) -> None:
                      "sumber daya cloud/repo/pembayaran atas nama proyek — biaya atau kebocoran data.",
               detail="\n".join(masked_s),
               highlight=types)
+
+
+def embedded_masked(secs: list[dict]) -> list[str]:
+    """Baris tersamar per secret (paling banyak 5 per jenis / 10 total) + jumlah sisanya."""
+    shown = shown_secrets(secs)
+    return [f"{s['type']} #{i} ({_secret_note(s)})" for i, s in enumerate(shown, 1)] + more_line(len(secs), len(shown))
+
+
+def _secret_note(s: dict) -> str:
+    """Keterangan tanpa nilai: panjang nilai, atau keadaan key PEM (terpotong / header saja)."""
+    if s.get("unreadable"):
+        return "isi key tak terbaca utuh"
+    return "header saja, tanpa isi key" if s.get("header_only") else f"nilai disembunyikan, {len(s['match'])} karakter"
+
+
+def embedded_no_mark(secs: list[dict]) -> dict:
+    """Ada key PEM yang isinya tak terbaca utuh: ID tak mengikuti nilainya, jadi temuan tak boleh ditandai dicek aman."""
+    return {"no_mark": True} if any(s.get("unreadable") for s in secs) else {}
 
 
 def cleartext_url_findings(re_facts: dict, ctp: dict, F: Findings, src: str = SRC_DART,
