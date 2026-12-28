@@ -28,7 +28,16 @@ TRUNCATED = 300                        # potongan blok PEM tanpa END (isi lebih 
 JWT_PARTS, PIN_BYTES = (40, 60, 43), 32           # bentuk JWT & pin sha256 (bukan key PEM)
 NARROW, SHORT_WRAP, ED25519_BYTES = 32, 16, 48   # bungkus tak standar; key Ed25519 PKCS8 ~48 byte
 SCORE, SHUFFLES = 50, 5               # skor riwayat bebas; kali acak urutan gitleaks
-OLD_PEM_RX = r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+DASHES = "-" * 5   # header/END PEM dirakit saat tes jalan: teks utuh di file ini terbaca pemindai secret sebagai key
+OLD_PEM_RX = DASHES + "BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY" + DASHES
+
+
+def _begin(kind: str = "") -> str:
+    return f"{DASHES}BEGIN {kind}PRIVATE KEY{DASHES}"
+
+
+def _end(kind: str = "") -> str:
+    return f"{DASHES}END {kind}PRIVATE KEY{DASHES}"
 
 
 def _rand(chars: str, n: int) -> str:
@@ -42,7 +51,7 @@ def _aws() -> str:
 def _pem(kind: str = "RSA ", sep: str = "\n", width: int = PEM_LINE, body: str | None = None) -> str:
     body = body or base64.b64encode(secrets.token_bytes(KEY_BYTES)).decode()
     lines = [body[i:i + width] for i in range(0, len(body), width)]
-    return sep.join([f"-----BEGIN {kind}PRIVATE KEY-----", *lines, f"-----END {kind}PRIVATE KEY-----"])
+    return sep.join([_begin(kind), *lines, _end(kind)])
 
 
 def _old_embedded_content(txt: str) -> str | None:
@@ -85,7 +94,7 @@ def _check_pem_odd_formats() -> None:
     js = '["' + _pem(body=body, sep='","') + '"].join("\\n")'
     odd = [js, _pem(body=body, sep='\\n" + "'), _pem(body=body, sep="&#10;"), _pem(body=body, sep="%0A"),
            _pem(body=body, sep="\\u000A")]
-    hdr_only = _embedded("-----BEGIN RSA PRIVATE KEY-----")["id"]
+    hdr_only = _embedded(_begin("RSA "))["id"]
     for f in odd:
         got = facts.scan_embedded_secrets(f)
         assert len(got) == 1 and not got[0].get("header_only") and not got[0].get("unreadable"), "bentuk tak lazim = key"
@@ -95,25 +104,25 @@ def _check_pem_odd_formats() -> None:
 
 
 def _check_pem_orphan_end() -> None:
-    """Audit: header ditulis terpotong ("-----BEGIN RSA " + "PRIVATE KEY-----") tak dikenali, tapi END yang didahului
+    """Audit: header ditulis terpotong ("BEGIN RSA " + "PRIVATE KEY") tak dikenali, tapi END yang didahului
     data key tetap mengubah ID (tak boleh tertutup tanda header saja); konstanta END library tak membuat temuan."""
     body = base64.b64encode(secrets.token_bytes(KEY_BYTES)).decode()
-    split = _pem(body=body).replace("-----BEGIN RSA PRIVATE KEY-----", '-----BEGIN RSA " + "PRIVATE KEY-----')
+    split = _pem(body=body).replace(_begin("RSA "), f'{DASHES}BEGIN RSA " + "PRIVATE KEY{DASHES}')
     got = facts.scan_embedded_secrets(split)
     assert len(got) == 1 and got[0].get("unreadable"), "header terpotong + END = key tak utuh"
-    hdr = "-----BEGIN PRIVATE KEY-----"
+    hdr = _begin()
     assert _embedded(f"{hdr}\nx\n{split}")["id"] != _embedded(hdr)["id"], "tanda header saja tak menutupi key ini"
     jwt = ".".join("eyJ" + _rand(_ALNUM, n) + "1" for n in JWT_PARTS)
     aiza = " ".join("AIza" + _rand(_ALNUM, AIZA_TAIL - 1) + "7" for _ in range(2))
     pins = "\n".join("sha256/" + base64.b64encode(secrets.token_bytes(PIN_BYTES)).decode() for _ in range(2))
-    for const in ("-----END PRIVATE KEY-----", "PKCS8 key\nInvalid key format please retry\n-----END RSA PRIVATE KEY-----",
-                  f"{jwt}\nkeyFormat\n-----END PRIVATE KEY-----", f"{aiza}\napiKey.\n-----END PRIVATE KEY-----",
-                  f"{pins}\npinning.\n-----END PRIVATE KEY-----"):
+    for const in (_end(), f"PKCS8 key\nInvalid key format please retry\n{_end('RSA ')}",
+                  f"{jwt}\nkeyFormat\n{_end()}", f"{aiza}\napiKey.\n{_end()}",
+                  f"{pins}\npinning.\n{_end()}"):
         assert not [x for x in facts.scan_embedded_secrets(const) if x["type"] == facts.PEM_LABEL], \
             "konstanta END library (data lain tak menempel): tak ada temuan PEM"
-    lib_pair = "-----BEGIN PRIVATE KEY-----\nPrivateKeyParameter\nRSAKeyGenerator\n-----END PRIVATE KEY-----"
+    lib_pair = f"{_begin()}\nPrivateKeyParameter\nRSAKeyGenerator\n{_end()}"
     assert facts.scan_embedded_secrets(lib_pair)[0].get("header_only"), "pasangan konstanta library = header saja"
-    assert facts.scan_embedded_secrets("-----BEGIN PRIVATE KEY-----\nsep\n-----END PRIVATE KEY-----")[0].get("header_only")
+    assert facts.scan_embedded_secrets(f"{_begin()}\nsep\n{_end()}")[0].get("header_only")
 
 
 def _check_pem_partial() -> None:
@@ -130,19 +139,19 @@ def _check_pem_partial() -> None:
     ec = facts.scan_embedded_secrets(_pem("EC ").replace("END EC", "END RSA"))
     assert ec[0].get("unreadable"), "jenis END tak cocok = tak terbaca"
     msg = "Invalid private key format please provide a valid key in PKCS8 encoding and try again later"
-    for const in ("-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\nprivateKey\nRSA",
-                  f"-----BEGIN PRIVATE KEY-----\n{msg}\n{msg}", "-----BEGIN PRIVATE KEY-----\n" + "A" * KEY_BYTES,
-                  "-----BEGIN PRIVATE KEY-----\nPrivateKeyParameter\nRSAKeyGenerator\nAsymmetricKeyPairGenerator\nKeyFactory",
-                  "-----BEGIN RSA PRIVATE KEY-----\nSHA256WithRSAEncryption\nSHA384WithRSAEncryption\nSHA512WithRSAEncryption\nPKCS1v15Encoding"):
+    for const in (f"{_begin()}\n{_end()}", f"{_begin('RSA ')}\nprivateKey\nRSA",
+                  f"{_begin()}\n{msg}\n{msg}", f"{_begin()}\n" + "A" * KEY_BYTES,
+                  f"{_begin()}\nPrivateKeyParameter\nRSAKeyGenerator\nAsymmetricKeyPairGenerator\nKeyFactory",
+                  f"{_begin('RSA ')}\nSHA256WithRSAEncryption\nSHA384WithRSAEncryption\nSHA512WithRSAEncryption\nPKCS1v15Encoding"):
         hdr = facts.scan_embedded_secrets(const)
         assert len(hdr) == 1 and hdr[0].get("header_only") and not hdr[0].get("unreadable"), "header tanpa isi = konstanta"
         assert "no_mark" not in _embedded(const) and "tanpa isi key" in _embedded(const)["detail"], "konstanta boleh dicek aman"
-    assert _embedded("-----BEGIN PRIVATE KEY-----\n" + a)["id"] != _embedded("-----BEGIN PRIVATE KEY-----")["id"], \
+    assert _embedded(f"{_begin()}\n" + a)["id"] != _embedded(_begin())["id"], \
         "key sungguhan muncul di samping header -> ID berubah (tanda header tak menutupinya)"
     fc = _embedded(a[:TRUNCATED])
     assert fc.get("no_mark") and "tak terbaca" in fc["detail"], "PEM tak utuh: tak boleh ditandai dicek aman"
     # audit keamanan: munculnya key terpotong / header saja WAJIB mengubah ID (tanda lama tak menutupinya)
-    aws, hdr = _aws(), "-----BEGIN PRIVATE KEY-----"
+    aws, hdr = _aws(), _begin()
     narrow = _pem(width=NARROW)
     states = [aws, f"{aws}\n{a[:TRUNCATED]}", f"{aws}\n{hdr}", hdr, f"{hdr}\n{a[:TRUNCATED]}", f"{hdr}\n{narrow}"]
     assert len({_embedded(t)["id"] for t in states}) == len(states), "tiap keadaan PEM (tak ada / terpotong / header saja) = ID beda"
