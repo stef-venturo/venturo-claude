@@ -92,16 +92,16 @@ def _check_routes(ipa: Path, scan: ScanFixture) -> None:
 
 def _check_cleartext(ipa: Path, scan: ScanFixture) -> None:
     valid = ("http://192.0.2.1/login,http://[2001:db8::1]:8080/auth/login\0http://10.0.2.2/login"
-             "\0http://api.fixture.dev%s")
+             "\0http://api.fixture.dev%s\0http://192.168.1.5%s\0http://api-objc.fixture.dev%@")
     invalid = "\0".join(f"http://{host}/login" for host in (
         "0.0.0.0", "[::]", "[::1]", "127.0.0.1", "api.fixture.dev:bad", "api.fixture.dev:0",
         "api.fixture.dev:99999", "[2001:db8::a]:", "192.0.2.999",
         "api%s.fixture.dev", "api.fixture.dev%2f"))
-    invalid += "\0http://api.fixture.dev.%s"
+    invalid += "\0http://api.fixture.dev.%s\0http://api.fixture.dev.%@\0http://127.0.0.1%s"
     for flutter in (False, True):
         out, report, page = scan(ipa, valid, flutter)
         finding, = [f for f in report["findings"] if f["rule_id"] == "NET-CLEARTEXT-URL"]
-        assert finding["evidence"] == "10.0.2.2, 192.0.2.1, 2001:db8::1, api.fixture.dev"
+        assert finding["evidence"] == "10.0.2.2, 192.0.2.1, 192.168.1.5, 2001:db8::1, api-objc.fixture.dev, api.fixture.dev"
         assert finding["severity"] == "low"
         assert "/auth/login" not in out + page and ":8080" not in out + page
         _, report, _ = scan(ipa, invalid, flutter)

@@ -33,6 +33,7 @@ _AUTH = re.compile(
 )
 _API = re.compile(r"/(?:api|v[0-9]+|users?)(?=/|$)", re.I)
 _STATIC_ASSET = re.compile(r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js)/?$", re.I)
+_HTTP_HOST_FORMAT = re.compile(r"(?i:http://[a-z0-9._-]*[a-z0-9])%[s@]", re.ASCII)
 
 
 def valid_domain(host: str) -> bool:
@@ -87,8 +88,8 @@ def cleartext_hosts(line: str, ignored: tuple[str, ...]) -> Iterator[str]:
         if not url.lower().startswith("http://"):
             continue
         # A format string can append a dynamic path to a literal HTTP host.
-        if url.endswith("%s") and valid_http_host(url[len("http://"):-2]):
-            url = url.removesuffix("%s")
+        if _HTTP_HOST_FORMAT.fullmatch(url):
+            url = url[:-2]
         parsed = _parse(url)
         if not parsed:
             continue
