@@ -1,4 +1,4 @@
-"""Selfcheck akurasi secret & URL (FEI-158): ID dari isi key PEM, batas 5/10 hanya tampilan, ID lama
+"""Selfcheck akurasi secret & URL (FEI-158, FEI-161): ID dari isi key PEM, batas 5/10 hanya tampilan, ID lama
 dipetakan di riwayat tanpa membawa tanda dicek aman, awalan key dikenal selalu disamarkan, host URL.
 Nilai palsu dirakit acak saat runtime dan tak pernah dicetak: file ini sendiri tak boleh terbaca
 sebagai kredensial, dan pesan assert tidak memuat nilai."""
@@ -14,6 +14,7 @@ from pathlib import Path
 import facts
 import gitleaks_run
 import history
+import merge
 import rules_dart
 import rules_dex
 from findings import Findings
@@ -28,7 +29,16 @@ TRUNCATED = 300                        # potongan blok PEM tanpa END (isi lebih 
 JWT_PARTS, PIN_BYTES = (40, 60, 43), 32           # bentuk JWT & pin sha256 (bukan key PEM)
 NARROW, SHORT_WRAP, ED25519_BYTES = 32, 16, 48   # bungkus tak standar; key Ed25519 PKCS8 ~48 byte
 SCORE, SHUFFLES = 50, 5               # skor riwayat bebas; kali acak urutan gitleaks
-OLD_PEM_RX = r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+DASHES = "-" * 5   # header/END PEM dirakit saat tes jalan: teks utuh di file ini terbaca pemindai secret sebagai key
+OLD_PEM_RX = DASHES + "BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY" + DASHES
+
+
+def _begin(kind: str = "") -> str:
+    return f"{DASHES}BEGIN {kind}PRIVATE KEY{DASHES}"
+
+
+def _end(kind: str = "") -> str:
+    return f"{DASHES}END {kind}PRIVATE KEY{DASHES}"
 
 
 def _rand(chars: str, n: int) -> str:
@@ -42,7 +52,7 @@ def _aws() -> str:
 def _pem(kind: str = "RSA ", sep: str = "\n", width: int = PEM_LINE, body: str | None = None) -> str:
     body = body or base64.b64encode(secrets.token_bytes(KEY_BYTES)).decode()
     lines = [body[i:i + width] for i in range(0, len(body), width)]
-    return sep.join([f"-----BEGIN {kind}PRIVATE KEY-----", *lines, f"-----END {kind}PRIVATE KEY-----"])
+    return sep.join([_begin(kind), *lines, _end(kind)])
 
 
 def _old_embedded_content(txt: str) -> str | None:
@@ -85,7 +95,7 @@ def _check_pem_odd_formats() -> None:
     js = '["' + _pem(body=body, sep='","') + '"].join("\\n")'
     odd = [js, _pem(body=body, sep='\\n" + "'), _pem(body=body, sep="&#10;"), _pem(body=body, sep="%0A"),
            _pem(body=body, sep="\\u000A")]
-    hdr_only = _embedded("-----BEGIN RSA PRIVATE KEY-----")["id"]
+    hdr_only = _embedded(_begin("RSA "))["id"]
     for f in odd:
         got = facts.scan_embedded_secrets(f)
         assert len(got) == 1 and not got[0].get("header_only") and not got[0].get("unreadable"), "bentuk tak lazim = key"
@@ -95,25 +105,25 @@ def _check_pem_odd_formats() -> None:
 
 
 def _check_pem_orphan_end() -> None:
-    """Audit: header ditulis terpotong ("-----BEGIN RSA " + "PRIVATE KEY-----") tak dikenali, tapi END yang didahului
+    """Audit: header ditulis terpotong ("BEGIN RSA " + "PRIVATE KEY") tak dikenali, tapi END yang didahului
     data key tetap mengubah ID (tak boleh tertutup tanda header saja); konstanta END library tak membuat temuan."""
     body = base64.b64encode(secrets.token_bytes(KEY_BYTES)).decode()
-    split = _pem(body=body).replace("-----BEGIN RSA PRIVATE KEY-----", '-----BEGIN RSA " + "PRIVATE KEY-----')
+    split = _pem(body=body).replace(_begin("RSA "), f'{DASHES}BEGIN RSA " + "PRIVATE KEY{DASHES}')
     got = facts.scan_embedded_secrets(split)
     assert len(got) == 1 and got[0].get("unreadable"), "header terpotong + END = key tak utuh"
-    hdr = "-----BEGIN PRIVATE KEY-----"
+    hdr = _begin()
     assert _embedded(f"{hdr}\nx\n{split}")["id"] != _embedded(hdr)["id"], "tanda header saja tak menutupi key ini"
     jwt = ".".join("eyJ" + _rand(_ALNUM, n) + "1" for n in JWT_PARTS)
     aiza = " ".join("AIza" + _rand(_ALNUM, AIZA_TAIL - 1) + "7" for _ in range(2))
     pins = "\n".join("sha256/" + base64.b64encode(secrets.token_bytes(PIN_BYTES)).decode() for _ in range(2))
-    for const in ("-----END PRIVATE KEY-----", "PKCS8 key\nInvalid key format please retry\n-----END RSA PRIVATE KEY-----",
-                  f"{jwt}\nkeyFormat\n-----END PRIVATE KEY-----", f"{aiza}\napiKey.\n-----END PRIVATE KEY-----",
-                  f"{pins}\npinning.\n-----END PRIVATE KEY-----"):
+    for const in (_end(), f"PKCS8 key\nInvalid key format please retry\n{_end('RSA ')}",
+                  f"{jwt}\nkeyFormat\n{_end()}", f"{aiza}\napiKey.\n{_end()}",
+                  f"{pins}\npinning.\n{_end()}"):
         assert not [x for x in facts.scan_embedded_secrets(const) if x["type"] == facts.PEM_LABEL], \
             "konstanta END library (data lain tak menempel): tak ada temuan PEM"
-    lib_pair = "-----BEGIN PRIVATE KEY-----\nPrivateKeyParameter\nRSAKeyGenerator\n-----END PRIVATE KEY-----"
+    lib_pair = f"{_begin()}\nPrivateKeyParameter\nRSAKeyGenerator\n{_end()}"
     assert facts.scan_embedded_secrets(lib_pair)[0].get("header_only"), "pasangan konstanta library = header saja"
-    assert facts.scan_embedded_secrets("-----BEGIN PRIVATE KEY-----\nsep\n-----END PRIVATE KEY-----")[0].get("header_only")
+    assert facts.scan_embedded_secrets(f"{_begin()}\nsep\n{_end()}")[0].get("header_only")
 
 
 def _check_pem_partial() -> None:
@@ -130,19 +140,19 @@ def _check_pem_partial() -> None:
     ec = facts.scan_embedded_secrets(_pem("EC ").replace("END EC", "END RSA"))
     assert ec[0].get("unreadable"), "jenis END tak cocok = tak terbaca"
     msg = "Invalid private key format please provide a valid key in PKCS8 encoding and try again later"
-    for const in ("-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\nprivateKey\nRSA",
-                  f"-----BEGIN PRIVATE KEY-----\n{msg}\n{msg}", "-----BEGIN PRIVATE KEY-----\n" + "A" * KEY_BYTES,
-                  "-----BEGIN PRIVATE KEY-----\nPrivateKeyParameter\nRSAKeyGenerator\nAsymmetricKeyPairGenerator\nKeyFactory",
-                  "-----BEGIN RSA PRIVATE KEY-----\nSHA256WithRSAEncryption\nSHA384WithRSAEncryption\nSHA512WithRSAEncryption\nPKCS1v15Encoding"):
+    for const in (f"{_begin()}\n{_end()}", f"{_begin('RSA ')}\nprivateKey\nRSA",
+                  f"{_begin()}\n{msg}\n{msg}", f"{_begin()}\n" + "A" * KEY_BYTES,
+                  f"{_begin()}\nPrivateKeyParameter\nRSAKeyGenerator\nAsymmetricKeyPairGenerator\nKeyFactory",
+                  f"{_begin('RSA ')}\nSHA256WithRSAEncryption\nSHA384WithRSAEncryption\nSHA512WithRSAEncryption\nPKCS1v15Encoding"):
         hdr = facts.scan_embedded_secrets(const)
         assert len(hdr) == 1 and hdr[0].get("header_only") and not hdr[0].get("unreadable"), "header tanpa isi = konstanta"
         assert "no_mark" not in _embedded(const) and "tanpa isi key" in _embedded(const)["detail"], "konstanta boleh dicek aman"
-    assert _embedded("-----BEGIN PRIVATE KEY-----\n" + a)["id"] != _embedded("-----BEGIN PRIVATE KEY-----")["id"], \
+    assert _embedded(f"{_begin()}\n" + a)["id"] != _embedded(_begin())["id"], \
         "key sungguhan muncul di samping header -> ID berubah (tanda header tak menutupinya)"
     fc = _embedded(a[:TRUNCATED])
     assert fc.get("no_mark") and "tak terbaca" in fc["detail"], "PEM tak utuh: tak boleh ditandai dicek aman"
     # audit keamanan: munculnya key terpotong / header saja WAJIB mengubah ID (tanda lama tak menutupinya)
-    aws, hdr = _aws(), "-----BEGIN PRIVATE KEY-----"
+    aws, hdr = _aws(), _begin()
     narrow = _pem(width=NARROW)
     states = [aws, f"{aws}\n{a[:TRUNCATED]}", f"{aws}\n{hdr}", hdr, f"{hdr}\n{a[:TRUNCATED]}", f"{hdr}\n{narrow}"]
     assert len({_embedded(t)["id"] for t in states}) == len(states), "tiap keadaan PEM (tak ada / terpotong / header saja) = ID beda"
@@ -245,6 +255,75 @@ def _check_legacy_guards() -> None:
         assert "ditandai dicek aman" in history.mark("F-bbbbbb", "aman", "com.n"), "no_mark ikut scan terakhir"
 
 
+def _merged(*texts: str) -> list[dict]:
+    """Laporan gabungan dari temuan secret tertanam (satu APK, tanpa temuan repo)."""
+    return merge.merge({"findings": [_embedded(t) for t in texts]}, {})["merged"]
+
+
+def _check_merged_ids() -> None:
+    """FEI-161: M-ID secret tertanam APK, key admin Supabase, dan key Google ikut nilainya; temuan biasa tidak berubah."""
+    a, b = _aws(), _aws()
+    one, two = _merged(a)[0], _merged(b)[0]
+    assert one["id"] != two["id"], "secret APK diganti -> M-ID baru (dulu sama: tanda lama terbawa)"
+    assert _merged(a)[0]["id"] == one["id"], "nilai sama -> M-ID sama"
+    assert one["legacy_id"] == two["legacy_id"] == history.stable_id("M", one["category"], one["location"], one["title"]), \
+        "ID lama = rumus lama, bukan F-ID"
+    for prefix, tail, rule in (("sb_secret_", SB_TAIL, _supabase), ("AIza", AIZA_TAIL, _google)):
+        ids = {merge.merge({"findings": rule(prefix + _rand(_ALNUM, tail))}, {})["merged"][0]["id"] for _ in range(2)}
+        assert len(ids) == 2, f"{prefix}: M-ID ikut nilai"
+    plain = {"id": "F-abcdef", "severity": "low", "category": "MSTG-CODE-1", "title": "Biasa", "location": "m"}
+    m = merge.merge({"findings": [plain]}, {})["merged"][0]
+    assert m["id"] == history.stable_id("M", "MSTG-CODE-1", "m", "Biasa") and "legacy_id" not in m, "temuan biasa: tetap"
+    gl = {**plain, "source": "gitleaks", "cwe": "CWE-798", "id_by_value": True}
+    assert "legacy_id" not in merge.merge({"findings": [gl]}, {})["merged"][0], "secret gitleaks: M-ID sudah ikut nilai"
+    import cli
+    assert not re.search("id_by_value|legacy_id", cli.to_json(_merged(a))), "penanda dalam program tak ke JSON"
+
+
+def _supabase(key: str) -> list[dict]:
+    F, rf = Findings(), facts._facts_from_text(key)
+    rules_dart._backend_key_findings(rf["backend_keys"], rules_dart.SRC_DART, F, legacy=rf["legacy_contents"])
+    return F.items
+
+
+def _google(key: str) -> list[dict]:
+    F = Findings()
+    rules_dart.dart_google_key_finding({}, facts._facts_from_text(key), F)
+    return F.items
+
+
+def _scan_merged(items: list[dict]) -> dict:
+    import cli
+    return cli.remember("gabungan", {"summary": {"score": SCORE}}, items, ("com.g", "com.g"), "/r")
+
+
+def _state(root: str, finding_id: str) -> str:
+    """Status satu temuan di checklist gabungan (belum / dicek / beres)."""
+    folder = next(p for p in Path(root).iterdir() if p.is_dir())
+    last = json.loads((folder / "gabungan" / "last.json").read_text())
+    rows = history.checklist(last, history._checked(folder / history.CHECKED_FILE) or {}, None)
+    return next(x["state"] for x in rows if x["id"] == finding_id)
+
+
+def _check_merged_upgrade() -> None:
+    """Riwayat gabungan versi lama: tak ada beres/baru palsu, tanda lama tak ikut; ganti secret -> baru + beres."""
+    cur, rotated = _merged(_aws()), _merged(_aws())
+    now, after = cur[0]["id"], rotated[0]["id"]
+    before = {k: v for k, v in cur[0].items() if k != "legacy_id"} | {"id": cur[0]["legacy_id"]}
+    with history.temp_history_dir() as root:
+        _scan_merged([before])
+        history.mark(before["id"], "key uji, sudah dicek", "com.g")
+        assert _state(root, before["id"]) == "dicek"
+        up = _scan_merged(cur)
+        assert (up["new"], up["fixed"], up["still"]) == ([], [], [now]), up
+        assert _state(root, now) == "belum", "tanda lama tak terbawa"
+        history.mark(now, "dicek ulang", "com.g")
+        assert not _scan_merged(cur)["new"] and _state(root, now) == "dicek", "scan ulang: tanda tetap"
+        diff = _scan_merged(rotated)
+        assert ([f["id"] for f in diff["new"]], [f["id"] for f in diff["fixed"]]) == ([after], [now]), diff
+        assert _state(root, after) == "belum", "secret pengganti wajib dicek lagi"
+
+
 def _check_known_prefix_masked() -> None:
     aws, ghp = _aws(), "ghp_" + _rand(_ALNUM, GHP_TAIL - 1) + secrets.choice(string.digits)
     aws_letters = "AKIA" + _rand(string.ascii_uppercase, AWS_TAIL)   # ~3.6% key AWS asli tanpa angka
@@ -308,6 +387,8 @@ def run() -> None:
         _check_pem_finding_ids()
         _check_embedded_limits()
         _check_key_limits()
+        _check_merged_ids()
+        _check_merged_upgrade()
         _check_known_prefix_masked()
         _check_url_host()
         _check_report_edges()

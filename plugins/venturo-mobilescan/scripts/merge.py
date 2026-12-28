@@ -29,14 +29,19 @@ MANIFEST_FLAGS = {"android:usesCleartextTraffic": "usesCleartextTraffic", "andro
                   "android:networkSecurityConfig": "networkSecurityConfig"}
 
 
+def _secret_key(s: dict) -> tuple:
+    return s.get("RuleID"), s.get("File"), s.get("SecretHash") or s.get("StartLine")
+
+
 def _secret_groups(rep: dict) -> dict[tuple, dict]:
-    """(jenis, file, nilai) -> temuan pertama + ada di file sekarang + commit yang memuatnya."""
+    """(jenis, file, nilai) -> temuan terparah + ada di file sekarang + commit yang memuatnya."""
     groups: dict[tuple, dict] = {}
     for where, items in (("now", rep.get("working_tree") or []), ("history", rep.get("history") or [])):
         for s in items:
-            g = groups.setdefault((s.get("RuleID"), s.get("File"), s.get("SecretHash") or s.get("StartLine")),
-                                  {"s": s, "now": False, "commits": set()})
+            g = groups.setdefault(_secret_key(s), {"s": s, "now": False, "commits": set()})
             g["now"] = g["now"] or where == "now"
+            if SEV_ORDER[s["severity"]] < SEV_ORDER[g["s"]["severity"]]:
+                g["s"] = s   # commit beda bisa beda nasib (mis. satu pernah masuk lib/): pakai yang terparah
             if where == "history" and s.get("Commit"):
                 g["commits"].add(s["Commit"][:7])
     return groups
@@ -49,9 +54,14 @@ def _secret_evidence(s: dict, g: dict) -> str:
     where = "ada di file sekarang" if g["now"] else "sudah dihapus dari file, masih di riwayat git"
     if s.get("gitignored"):
         where = "ada di file yang di-gitignore (tidak ter-commit, tapi tetap ikut dibundel)"
+    elif g.get("outside_now"):
+        where = "masih ada di file ini, yang sekarang di luar folder app"
     if g["commits"]:
         where += f"; tercatat di {len(g['commits'])} commit ({', '.join(sorted(g['commits'])[:COMMITS_SHOWN])})"
-    if s.get("app_path"):
+    if s.get("app_paths"):
+        where += (f"; file di path ini pernah di-rename ke {s['app_paths'][-1]} (folder app), jadi secret ini "
+                  "bisa pernah ikut app: tetap dihitung temuan app")
+    elif s.get("app_path"):
         where += f"; file ini kemudian dipindah ke {s['app_path']}"
     if s.get("scope_uncertain"):
         where += ("; path ini sudah tidak ada di repo, jadi tidak bisa dipastikan di luar folder app "
@@ -78,6 +88,9 @@ def secret_items(rep: dict) -> list[dict]:
     """Temuan secret file sekarang + riwayat git digabung per (jenis, file, nilai secret).
     Nilai = hash bergaram dari gitleaks_run: secret yang sama di banyak commit = satu temuan."""
     groups = _secret_groups(rep)
+    for s in (rep.get("outside_app") or {}).get("working_tree") or []:   # nilai + file sama, kini di luar app
+        if g := groups.get(_secret_key(s)):
+            g["outside_now"] = not g["now"]
     out = [_secret_item(rule, path, g) for (rule, path, _), g in sorted(groups.items(), key=lambda kv: (
         SEV_ORDER.get(kv[1]["s"]["severity"], 9), kv[0][1] or "", kv[1]["s"].get("StartLine") or 0))]
     # ID tanpa nomor baris (baris bergeser != beres), dengan hash nilai: tanda tak pindah ke secret lain
@@ -166,7 +179,17 @@ def _link_placeholders(merged: list[dict], uncertain: list[dict], manifest: str 
 
 
 def _is_secret(x: dict) -> bool:
+    """Rumus M-ID sebelum 0.8.2: hanya secret gitleaks (repo / isi APK) yang memuat ID asal."""
     return x.get("kind") == "secret" or (x.get("source") == "gitleaks" and x.get("cwe") == "CWE-798")
+
+
+def _follows_value(x: dict) -> bool:
+    """ID asal ikut nilai: secret gitleaks + key/secret yang tertanam di biner APK (Findings.add_with_legacy)."""
+    return _is_secret(x) or bool(x.get("id_by_value"))
+
+
+def _merged_key(follows_value):
+    return lambda x: (x["category"], x["location"], x["title"], x["id"] if follows_value(x) else None)
 
 
 def _collect(apk_rep: dict, src_rep: dict, cfg: dict) -> list:
@@ -190,9 +213,13 @@ def _assign_merged_ids(merged: list) -> None:
     # `id` = M-ID (yang dicatat riwayat dan dipakai --cek); ID asal APK/source disimpan di `origin_id`.
     # Secret: ID asal (sudah memuat hash nilai) ikut kunci, supaya tanda dicek aman di M-ID juga menempel
     # ke nilai secret, bukan ke file/judul (rotasi atau hapus satu secret tak memindahkan tanda).
-    assign_ids(merged, "M", lambda x: (x["category"], x["location"], x["title"], x["id"] if _is_secret(x) else None),
-               field="mid")
+    assign_ids(merged, "M", _merged_key(_follows_value), field="mid")
+    # M-ID menurut rumus lama: riwayat gabungan dipetakan ke ID baru (history.record), bukan beres + baru.
+    # Menimpa legacy_id milik ID asal (F-...), yang tak pernah tercatat di riwayat gabungan.
+    assign_ids(merged, "M", _merged_key(_is_secret), field="legacy_id")
     for x in merged:
+        if x["legacy_id"] == x["mid"]:
+            del x["legacy_id"]
         x["origin_id"], x["id"] = x.get("id"), x["mid"]
 
 

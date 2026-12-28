@@ -394,13 +394,17 @@ Di laporan gabungan (`combined-*.json`), `id` tiap temuan `merged` adalah ID gab
 dicatat riwayat `[APK+source]` dan yang dipakai untuk `--cek`. ID asal APK/source ada di `origin_id`.
 ID temuan secret mengikuti nilai secret-nya (lewat hash), bukan nomor baris: baris bergeser tidak mengubah
 ID, tapi secret yang dirotasi atau diganti (mis. key dev jadi key prod dengan nama sama) muncul sebagai
-temuan baru dan tanda dicek aman lama tidak ikut. ID berakhiran `-2`, `-3` = temuan kembar yang hanya
+temuan baru dan tanda dicek aman lama tidak ikut (juga untuk ID `M-...` key/secret yang tertanam di kode APK). ID berakhiran `-2`, `-3` = temuan kembar yang hanya
 dibedakan urutan (mis. di APK, nilai secret sama persis dua kali di satu file); tidak bisa ditandai dicek
 aman. Di scan source, nilai sama di satu file (dan di commit mana pun) digabung jadi satu temuan.
 Temuan dengan `no_mark: true` (key PEM yang isinya tak terbaca utuh di biner) juga tidak bisa ditandai
 dicek aman. Daftar key di `detail` paling banyak 5 per jenis dan 10 total (sisanya "... dan N lainnya");
 jumlah di `evidence` dan ID temuan memakai semua key.
 `previous` kosong = scan pertama untuk app ini di laptop ini; jangan menyebutnya "tidak berubah".
+ID secret memakai garam per laptop: laporan dari laptop lain punya ID berbeda untuk secret yang sama, jadi jangan
+mencocokkan ID antarlaptop (pakai lokasi file + commit), dan tanda dicek aman dari laptop lain tidak berlaku di sini.
+Scanner tidak tahu secret sudah dirotasi: secret yang sudah dihapus tetap muncul "masih di riwayat git" dan tidak
+pernah beres. Jangan menyebutnya aman hanya karena sudah dihapus dari file.
 Kalau user bilang sebuah temuan sudah dicek dan aman (mis. izin kamera memang dibutuhkan), tandai dengan
 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/history.py" --cek <ID> --app <app yang dibahas> "<alasan dari user>"`. Hanya atas kata user,
 dengan alasannya; aturan lengkapnya di perintah `/mobilescan-status`. Tanda ini hanya mengubah checklist

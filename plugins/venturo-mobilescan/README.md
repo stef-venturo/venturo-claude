@@ -184,10 +184,17 @@ beres: secret dari scan sebelumnya tetap `[ ] belum` dengan catatan "belum dicek
 Tanda berlaku untuk satu app; kalau ID yang sama ada di beberapa app, tambahkan `--app <nama app>`.
 Tanda pada secret menempel ke nilai secret-nya (hash bergaram, nilai aslinya tidak pernah dibaca), bukan
 ke nomor baris: secret yang dirotasi atau diganti muncul lagi sebagai temuan baru. Garamnya per laptop
-(`~/.venturo/mobilescan-history/secret-salt`), jadi ID secret berbeda antar laptop. Key PEM dikenali dari isinya, bukan
+(`~/.venturo/mobilescan-history/secret-salt`), jadi ID secret berbeda antar laptop. ID tidak memuat nilai secret: isinya
+hanya potongan hash, tidak bisa dikembalikan ke nilai aslinya. Riwayat dan tanda dicek aman juga hanya ada di laptop yang
+melakukan scan: rekan yang memindai repo yang sama di laptopnya mendapat ID lain dan semua secret mulai lagi sebagai belum
+dicek. Untuk mencocokkan laporan antarlaptop, pakai lokasi file dan commit, bukan ID. Scanner tidak bisa tahu secret sudah
+dirotasi di layanannya: secret yang sudah dihapus dari file tetap muncul sebagai "masih di riwayat git" selama riwayat git
+menyimpannya, dan tidak pernah tercatat beres. Key PEM dikenali dari isinya, bukan
 header-nya; key PEM yang tak terbaca utuh (terpotong di biner) tidak bisa ditandai dicek aman. Setelah update
 dari versi di bawah 0.8.1, secret tertanam di biner yang memuat key PEM atau lebih dari 5 key sejenis mendapat
-ID baru: temuannya tidak tercatat beres, tapi tandanya perlu diulang sekali. Tanda pada secret
+ID baru: temuannya tidak tercatat beres, tapi tandanya perlu diulang sekali. Di laporan gabungan (APK + repo)
+hal yang sama berlaku setelah update dari versi di bawah 0.8.2 untuk semua key dan secret yang tertanam di
+kode APK: mulai versi itu ID gabungannya juga mengikuti nilai. Tanda pada secret
 perlu diulang kalau file garam itu terhapus, atau kalau gitleaks di-update dan aturan yang mendeteksi
 secret itu berganti nama. Kalau gitleaks tidak jalan (tidak terpasang / terlalu lama), secret dari scan
 sebelumnya ditandai "belum dicek ulang", bukan beres.
@@ -259,13 +266,14 @@ exit `0` meskipun cakupan terbatas. Periksa `scan_meta.code_limited` dan alasan 
 
 Monorepo (app Flutter di subfolder, mis. `mobile/` di samping `server/` dan `web/`): tunjuk folder app-nya.
 Secret dan file kredensial di luar folder itu tetap dilaporkan, tapi di bagian terpisah "Di luar app"
-(JSON: `outside_app`), tidak ikut dihitung sebagai temuan app.
+(JSON: `outside_app`), tidak ikut dihitung sebagai temuan app. Secret lama di riwayat git yang file-nya pernah di-rename
+ke folder app tetap dihitung temuan app, walau file itu sekarang ada di luar folder app.
 
 ## Isi plugin
 
 - `skills/mobilescan/SKILL.md`: instruksi untuk Claude.
 - `commands/mobilescan-status.md`: perintah `/mobilescan-status`.
-- `scripts/`: mesin scan **statik**. `cli.py` (pintu masuk), `cli_selfcheck.py` (`--selfcheck`), `doctor.py` (cek tool di mesin), `facts.py` (ambil fakta dari
+- `scripts/`: mesin scan **statik**. `cli.py` (pintu masuk), `cli_selfcheck.py` (`--selfcheck`, bagian IPA di `ios_cli_selfcheck.py`), `doctor.py` (cek tool di mesin), `facts.py` (ambil fakta dari
   APK), `rules.py` (fakta jadi temuan, urutan aturan + postur baik), `rules_manifest.py`
   (aturan manifest, sertifikat, NSC), `rules_dart.py` (aturan resources, secret gitleaks,
   kode Dart), `dex_strings.py` (string dan panggilan method kode Kotlin/Java dari DEX, APK native),

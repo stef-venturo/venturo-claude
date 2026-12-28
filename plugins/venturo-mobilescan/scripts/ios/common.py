@@ -168,13 +168,13 @@ def mask_random(text: str) -> str:
     return re.sub(r"[A-Za-z0-9_-]{12,}", lambda m: m.group(0) if _shown(text, m) else "(disembunyikan)", text)
 
 
-INTERNAL_KEYS = frozenset({"SecretHash", "legacy_id"})   # dipakai di dalam program, tak ditulis ke JSON
+INTERNAL_KEYS = frozenset({"SecretHash", "legacy_id", "id_by_value"})   # dipakai di dalam program, tak ditulis ke JSON
 
 
 def public(x, key: str | None = None, drop_internal: bool = False):
     """Salinan laporan yang aman ditulis/dibaca: semua teks lewat mask_random (kecuali KEEP_RAW).
     drop_internal=True juga membuang INTERNAL_KEYS (untuk JSON; HTML masih butuh hash untuk ID;
-    legacy_id hanya untuk memetakan riwayat)."""
+    legacy_id hanya untuk memetakan riwayat, id_by_value hanya untuk ID gabungan)."""
     if isinstance(x, dict):
         return {k: public(v, k, drop_internal) for k, v in x.items() if not (drop_internal and k in INTERNAL_KEYS)}
     if isinstance(x, list):

@@ -32,6 +32,9 @@ PIN = "".join(secrets.choice("123456789") for _ in range(7))   # password angka 
 WORD = "qz" + "".join(secrets.choice(string.ascii_lowercase) for _ in range(8))   # password kata pendek: dicek utuh
 
 
+DASHES = "-" * 5   # header PEM dirakit: teks utuh di file ini terbaca pemindai secret sebagai key
+
+
 def _rand(n: int, alphabet: str = string.ascii_letters + string.digits) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(n))
 
@@ -72,7 +75,7 @@ def _ipa(path: Path, c: dict[str, str]) -> None:
             "MinimumOSVersion": "12.0 " + c["cm"], "CFBundleShortVersionString": "1." + c["aws2"],
             "CFBundleURLTypes": [{"CFBundleURLSchemes": [f"twitterkit-{c['tw']}", "leakapp"]}],
             "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}}
-    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{c['pem']}\n-----END RSA PRIVATE KEY-----\n"
+    pem = f"{DASHES}BEGIN RSA PRIVATE KEY{DASHES}\n{c['pem']}\n{DASHES}END RSA PRIVATE KEY{DASHES}\n"
     b = "Payload/Leak.app"
     with zipfile.ZipFile(path, "w") as z:
         z.writestr(f"{b}/Info.plist", plistlib.dumps(info))
