@@ -29,14 +29,19 @@ MANIFEST_FLAGS = {"android:usesCleartextTraffic": "usesCleartextTraffic", "andro
                   "android:networkSecurityConfig": "networkSecurityConfig"}
 
 
+def _secret_key(s: dict) -> tuple:
+    return s.get("RuleID"), s.get("File"), s.get("SecretHash") or s.get("StartLine")
+
+
 def _secret_groups(rep: dict) -> dict[tuple, dict]:
-    """(jenis, file, nilai) -> temuan pertama + ada di file sekarang + commit yang memuatnya."""
+    """(jenis, file, nilai) -> temuan terparah + ada di file sekarang + commit yang memuatnya."""
     groups: dict[tuple, dict] = {}
     for where, items in (("now", rep.get("working_tree") or []), ("history", rep.get("history") or [])):
         for s in items:
-            g = groups.setdefault((s.get("RuleID"), s.get("File"), s.get("SecretHash") or s.get("StartLine")),
-                                  {"s": s, "now": False, "commits": set()})
+            g = groups.setdefault(_secret_key(s), {"s": s, "now": False, "commits": set()})
             g["now"] = g["now"] or where == "now"
+            if SEV_ORDER[s["severity"]] < SEV_ORDER[g["s"]["severity"]]:
+                g["s"] = s   # commit beda bisa beda nasib (mis. satu pernah masuk lib/): pakai yang terparah
             if where == "history" and s.get("Commit"):
                 g["commits"].add(s["Commit"][:7])
     return groups
@@ -49,9 +54,14 @@ def _secret_evidence(s: dict, g: dict) -> str:
     where = "ada di file sekarang" if g["now"] else "sudah dihapus dari file, masih di riwayat git"
     if s.get("gitignored"):
         where = "ada di file yang di-gitignore (tidak ter-commit, tapi tetap ikut dibundel)"
+    elif g.get("outside_now"):
+        where = "masih ada di file ini, yang sekarang di luar folder app"
     if g["commits"]:
         where += f"; tercatat di {len(g['commits'])} commit ({', '.join(sorted(g['commits'])[:COMMITS_SHOWN])})"
-    if s.get("app_path"):
+    if s.get("app_paths"):
+        where += (f"; file di path ini pernah di-rename ke {s['app_paths'][-1]} (folder app), jadi secret ini "
+                  "bisa pernah ikut app: tetap dihitung temuan app")
+    elif s.get("app_path"):
         where += f"; file ini kemudian dipindah ke {s['app_path']}"
     if s.get("scope_uncertain"):
         where += ("; path ini sudah tidak ada di repo, jadi tidak bisa dipastikan di luar folder app "
@@ -78,6 +88,9 @@ def secret_items(rep: dict) -> list[dict]:
     """Temuan secret file sekarang + riwayat git digabung per (jenis, file, nilai secret).
     Nilai = hash bergaram dari gitleaks_run: secret yang sama di banyak commit = satu temuan."""
     groups = _secret_groups(rep)
+    for s in (rep.get("outside_app") or {}).get("working_tree") or []:   # nilai + file sama, kini di luar app
+        if g := groups.get(_secret_key(s)):
+            g["outside_now"] = not g["now"]
     out = [_secret_item(rule, path, g) for (rule, path, _), g in sorted(groups.items(), key=lambda kv: (
         SEV_ORDER.get(kv[1]["s"]["severity"], 9), kv[0][1] or "", kv[1]["s"].get("StartLine") or 0))]
     # ID tanpa nomor baris (baris bergeser != beres), dengan hash nilai: tanda tak pindah ke secret lain

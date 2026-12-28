@@ -20,6 +20,8 @@ from pathlib import Path
 
 import gitleaks_run
 from findings import looks_random
+from git_renames import COMMIT_SHOWN, ancestry, follow_renames, parse_renames, rename_map, renamed_into
+from git_renames import git as _git
 
 SAFE_FIELDS = ("RuleID", "File", "StartLine", "Commit", "Date", "SecretHash")
 CRED_FILE_RX = re.compile(
@@ -45,12 +47,6 @@ def rate_secret(rule_id: str, ships: bool) -> dict:
             else "google" if rule_id in GOOGLE_RULES else "generic")
     r = rate(_SECRET_CVSS[(kind, ships)])
     return {"severity": r["band"], "cvss": {k: r[k] for k in ("id", "score", "vector", "basis")}}
-
-
-def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
-    r = subprocess.run(["git", "-C", str(repo), *args], input=stdin,
-                       capture_output=True, text=True, check=True)
-    return r.stdout
 
 
 def _asset_item(entry: str) -> str | None:
@@ -126,7 +122,6 @@ def _direct_child(path: str, folder: str) -> bool:
     return "/" not in rest or bool(_RES_VARIANT.fullmatch(rest))
 
 
-COMMIT_SHOWN = 12   # SHA commit dipendekkan seperti tampilan git
 
 
 def _safe(finding: dict) -> dict:
@@ -306,8 +301,9 @@ def _gitleaks_state(gitleaks: Path | None, use_gitleaks: bool) -> dict:
 
 
 def _paths(x: dict, path_of: str) -> tuple[str, ...]:
-    """Path saat commit + nama sekarang bila file dipindah. Salah satu di app = temuan app (dobel lebih aman)."""
-    return (x[path_of], x["app_path"]) if x.get("app_path") else (x[path_of],)
+    """Path saat commit + nama sekarang bila file dipindah + tujuan rename lain di folder app (`app_paths`).
+    Salah satu di app = temuan app (dobel lebih aman)."""
+    return (x[path_of], *([x["app_path"]] if x.get("app_path") else []), *(x.get("app_paths") or []))
 
 
 def _outside(x: dict, path_of: str, prefix: str) -> bool:
@@ -329,51 +325,27 @@ def _split_outside_app(report: dict, prefix: str) -> dict:
     return out
 
 
-def _rename_map(root: Path) -> dict[str, str]:
-    """Path lama -> path baru dari semua rename di riwayat git, urut dari commit terlama."""
-    return _parse_renames(_git(root, "log", "-M", "--diff-filter=R", "--name-status", "--format=", "--reverse",
-                               "-z").split("\0"))
-
-
-RENAME_TOKENS = 3   # status, path lama, path baru
-
-
-def _parse_renames(tokens: list[str]) -> dict[str, str]:
-    """Keluaran -z: `R<skor>`, path lama, path baru berurutan. Dibaca per tiga token supaya path yang
-    kebetulan berawalan R (Resources/, README) tak dikira status."""
-    renames, i = {}, 0
-    while i + 2 < len(tokens):
-        if re.fullmatch(r"R\d*", tokens[i]):
-            renames[tokens[i + 1]] = tokens[i + 2]
-            i += RENAME_TOKENS
-        else:
-            i += 1
-    return renames
-
-
-def _follow_renames(path: str, renames: dict[str, str]) -> str:
-    """Nama sekarang untuk path lama di riwayat (mis. lib/a.dart -> mobile/lib/a.dart setelah git mv)."""
-    seen = set()
-    while path in renames and path not in seen:
-        seen.add(path)
-        path = renames[path]
-    return path
-
-
 def _place_history(history: list[dict], root: Path, prefix: str, tracked: list[str]) -> list[dict]:
     """`File` di riwayat = path SAAT commit. App yang dipindah ke subfolder setelah secret di-commit:
     path lama diikuti lewat rename (`app_path`). Path yang kini tak ada di repo dan foldernya pun
-    tak ada lagi (mis. app dulu di root) ditandai `scope_uncertain`: tetap temuan app, bukan disembunyikan."""
+    tak ada lagi (mis. app dulu di root) ditandai `scope_uncertain`: tetap temuan app, bukan disembunyikan.
+    Path yang di-rename lebih dari sekali dan pernah masuk folder app membawa tujuan itu di `app_paths`."""
     if not history:
         return history
-    renames, now = _rename_map(root), set(tracked)
+    renames, now = rename_map(root), set(tracked)
+    ancestors = ancestry(root, renames)
     tops = {p.split("/", 1)[0] for p in now}
     out = []
     for f in history:
-        path = _follow_renames(f["File"], renames)
+        path = follow_renames(f["File"], renames)
         extra = {"app_path": path} if path != f["File"] else {}
         if _scope_uncertain((f["File"], path), prefix, tops, now):
             extra["scope_uncertain"] = True
+        elif not any(p.startswith(prefix) for p in (f["File"], path)):
+            # tanpa git dulu (murah); leluhur commit dibaca hanya untuk path yang mungkin pernah masuk folder app
+            if renamed_into(f["File"], renames, prefix) and (
+                    into_app := renamed_into(f["File"], renames, prefix, f.get("Commit"), ancestors)):
+                extra["app_paths"] = into_app
         out.append({**f, **extra})
     return out
 
@@ -706,8 +678,8 @@ def _moved_app_repo(root: Path, fake: str, fake2: str) -> None:
 
 def _check_moved_rules() -> None:
     """Audit perbaikan: path berawalan R, file dipindah KELUAR app, dan asal-usul tak pasti."""
-    tokens = ["R100", "Resources/foo.dart", "lib/foo.dart", "", "R090", "docs/a.md", "docs/b.md", ""]
-    assert _parse_renames(tokens) == {"Resources/foo.dart": "lib/foo.dart", "docs/a.md": "docs/b.md"}
+    tokens = ["c1", "\nR100", "Resources/foo.dart", "lib/foo.dart", "", "c2", "\nR090", "docs/a.md", "docs/b.md", ""]
+    assert parse_renames(tokens) == {"Resources/foo.dart": [("lib/foo.dart", "c1")], "docs/a.md": [("docs/b.md", "c2")]}
     out_of_app = {"File": "mobile/lib/k.dart", "app_path": "server/k.dart", "RuleID": "aws-access-token"}
     assert not _outside(out_of_app, "File", "mobile/"), "pernah di app: tetap temuan app"
     assert _tag([out_of_app], FlutterLayout(()), "mobile/")[0]["ships_in_apk"], "pernah ikut APK: severity tak turun"
