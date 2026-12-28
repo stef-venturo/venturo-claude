@@ -67,14 +67,21 @@ def _check_ip_hosts(ipa: Path, scan: ScanFixture) -> None:
 
 
 def _check_routes(ipa: Path, scan: ScanFixture) -> None:
-    auth_paths = ("/signin", "/token", "/authenticate", "/loginUser", "/login_with_otp",
-                  "/auth-token", "/api/login.php")
+    auth_paths = ("/signin", "/token", "/authenticate", "/authorize", "/authentication", "/loginuser",
+                  "/loginUser", "/login_with_otp",
+                  "/auth-token", "/api/login.php", "/oauth/callback.html")
+    assets = ("/assets/login/banner.png", "/assets/authorize/icon.SVG", "/api/auth/login.js")
     for flutter in (False, True):
         for path in (*auth_paths, "/author", "/authors", "/api/author", "/login-banner.png"):
             out, report, page = scan(ipa, "https://github-login.fixture.dev" + path, flutter)
             assert report["endpoints"]["hosts"] == ["github-login.fixture.dev"]
             assert (report["context"]["level"] == "high") == (path in auth_paths), path
             assert "github-login.fixture.dev" + path not in out + page
+        urls = "\0".join("https://github-login.fixture.dev" + path for path in assets)
+        if flutter:
+            urls = "\0".join((urls, *assets))
+        _, report, _ = scan(ipa, urls, flutter)
+        assert report["context"]["level"] != "high" and report["endpoints"]["path_count"] == 0
         urls = "https://m.facebook.com/{tenant:id}/auth/login\0https://api.mixpanel.com/{id:123}/signin"
         _, report, _ = scan(ipa, urls, flutter)
         assert report["context"]["level"] != "high" and report["endpoints"]["path_count"] == 0
@@ -84,14 +91,18 @@ def _check_routes(ipa: Path, scan: ScanFixture) -> None:
 
 
 def _check_cleartext(ipa: Path, scan: ScanFixture) -> None:
-    valid = "http://192.0.2.1/login,http://[2001:db8::1]:8080/auth/login\0http://10.0.2.2/login"
+    valid = ("http://192.0.2.1/login,http://[2001:db8::1]:8080/auth/login\0http://10.0.2.2/login"
+             "\0http://api.fixture.dev%s\0http://192.168.1.5%s\0http://api-objc.fixture.dev%@")
     invalid = "\0".join(f"http://{host}/login" for host in (
         "0.0.0.0", "[::]", "[::1]", "127.0.0.1", "api.fixture.dev:bad", "api.fixture.dev:0",
-        "api.fixture.dev:99999", "[2001:db8::a]:", "192.0.2.999"))
+        "api.fixture.dev:99999", "[2001:db8::a]:", "192.0.2.999",
+        "api%s.fixture.dev", "api.fixture.dev%2f"))
+    invalid += "\0http://api.fixture.dev.%s\0http://api.fixture.dev.%@\0http://127.0.0.1%s"
     for flutter in (False, True):
         out, report, page = scan(ipa, valid, flutter)
         finding, = [f for f in report["findings"] if f["rule_id"] == "NET-CLEARTEXT-URL"]
-        assert finding["evidence"] == "10.0.2.2, 192.0.2.1, 2001:db8::1" and finding["severity"] == "low"
+        assert finding["evidence"] == "10.0.2.2, 192.0.2.1, 192.168.1.5, 2001:db8::1, api-objc.fixture.dev, api.fixture.dev"
+        assert finding["severity"] == "low"
         assert "/auth/login" not in out + page and ":8080" not in out + page
         _, report, _ = scan(ipa, invalid, flutter)
         assert not report["endpoints"]["hosts"] and report["context"]["level"] != "high"
@@ -100,6 +111,12 @@ def _check_cleartext(ipa: Path, scan: ScanFixture) -> None:
 
 def _check_dart_evidence(ipa: Path, scan: ScanFixture) -> None:
     from facts import MAX_ENDPOINTS
+
+    for path in ("/authorize", "/authentication", "/loginuser"):
+        out, report, page = scan(ipa, path, True)
+        assert report["context"]["level"] == "high", path
+        assert report["endpoints"] == {"hosts": [], "path_count": 1, "path_source": "Dart"}
+        assert path not in out + page
 
     routes = [f"/api/v1/fixture{i}" for i in range(MAX_ENDPOINTS + 1)] + ["/auth/login"]
     out, report, page = scan(ipa, "\0".join(routes), True)
