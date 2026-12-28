@@ -26,12 +26,13 @@ _PLACEHOLDER = re.compile(r"\{[a-z0-9_.-]+\}")
 _URL = re.compile(r"""https?://(?:[^\s"'<>|^`\\\x00{}]+|\{[^{}\r\n]*\})+""", re.I | re.ASCII)
 _SEPARATOR = re.compile(r",(?=https?://)", re.I | re.ASCII)
 _RELATIVE = re.compile(r"""(?:^|[\s"'(,])(/(?!/)[^\s"'<>|^`\\\x00]+)""")
-_AUTH_WORDS = r"login|auth(?:enticate)?|oauth2?|signin|token|session|register|password|account"
+_AUTH_WORDS = (r"login|loginuser|auth(?:enticate)?|authentication|authorize|oauth2?|"
+               r"signin|token|session|register|password|account")
 _AUTH = re.compile(
-    r"/(?![^/]+\.(?i:png|jpe?g|gif|svg|webp|ico|css|js|html?)(?=/|$))"
-    rf"(?i:{_AUTH_WORDS})(?:[A-Z][A-Za-z0-9]*|[-_][a-zA-Z0-9_-]+|\.(?i:php|aspx?|jsp))?(?=/|$)"
+    rf"/(?i:{_AUTH_WORDS})(?:[A-Z][A-Za-z0-9]*|[-_][a-zA-Z0-9_-]+|\.(?i:php|aspx?|jsp))?(?=/|$)"
 )
 _API = re.compile(r"/(?:api|v[0-9]+|users?)(?=/|$)", re.I)
+_STATIC_ASSET = re.compile(r"\.(?:png|jpe?g|gif|svg|webp|ico|css|js)/?$", re.I)
 
 
 def valid_domain(host: str) -> bool:
@@ -85,6 +86,9 @@ def cleartext_hosts(line: str, ignored: tuple[str, ...]) -> Iterator[str]:
     for url in _urls(re.sub(r"(?=http://)", " ", line, flags=re.I)):
         if not url.lower().startswith("http://"):
             continue
+        # A format string can append a dynamic path to a literal HTTP host.
+        if url.endswith("%s") and valid_http_host(url[len("http://"):-2]):
+            url = url.removesuffix("%s")
         parsed = _parse(url)
         if not parsed:
             continue
@@ -127,6 +131,8 @@ def network_facts(lines: list[str], *, relative: bool = False) -> dict:
         if relative:
             candidates.extend(_relative_paths(line))
         for path in candidates:
+            if _STATIC_ASSET.search(path):
+                continue
             signal = _AUTH.search(path) or _API.search(path)
             if signal:
                 paths.add(path)

@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 from ios.common import ScanSummary
 
+_OSV_NATIVE_LOCKFILE_FORMATS = (2, 3)
+_OSV_DATABASE_UNAVAILABLE = 127
+
 
 def check_ios_controls(report, render) -> None:
     summary = ScanSummary(platform="ios", target_path="fixture.ipa")
@@ -122,28 +125,67 @@ def _check_swift_dependencies() -> None:
     with TemporaryDirectory() as tmp, patch("ios.swift_dependencies.subprocess.run") as run:
         lock = Path(tmp) / "Package.resolved"
         assert not scan(lock)["ran"] and not run.called
-        release = {"state": {"version": "1.0.0"}}
-        lock.write_text(json.dumps({"version": 2, "pins": [release]}))
+        lock.write_text("{invalid", encoding="utf-8")
+        assert "JSON SwiftPM" in scan(lock)["reason"] and not run.called
+        release = {"package": "Fixture", "repositoryURL": "https://github.com/example/fixture",
+                   "state": {"version": "1.0.0"}}
         package = {"package": {"name": "fixture", "version": "1.0.0", "ecosystem": "SwiftURL"}}
-        DB_UNAVAILABLE = 127
-        for code in (0, 1, DB_UNAVAILABLE):
-            package["vulnerabilities"] = [{"id": "TEST-1"}] if code == 1 else []
-            data = json.dumps({"results": [{"packages": [package]}]})
-            run.return_value = CompletedProcess([], code, stdout=data)
-            result = scan(lock)
-            assert "--offline" in run.call_args.args[0]
-            assert result["ran"] == (code != DB_UNAVAILABLE)
-            if result["ran"]:
-                assert bool(result["matches"]) == (code == 1)
-
+        _check_swift_current_formats(lock, release, package, run)
         _check_swift_incomplete(lock, release, run)
+
+        legacy = json.dumps({"version": 1, "object": {"pins": [release]}})
+        lock.write_text(legacy, encoding="utf-8")
+
+        def check_normalized(command, **_):
+            converted = Path(command[-1])
+            assert converted != lock and converted.name == lock.name
+            assert json.loads(converted.read_text(encoding="utf-8")) == {
+                "version": 2, "pins": [{"identity": "fixture", "kind": "remoteSourceControl",
+                                        "location": release["repositoryURL"], "state": release["state"]}],
+            }
+            return CompletedProcess([], 1, stdout=json.dumps({"results": [{"packages": [
+                {**package, "vulnerabilities": [{"id": "TEST-1"}]},
+            ]}]}))
+
+        run.side_effect = check_normalized
+        result = scan(lock)
+        assert result["complete"] and result["matches"][0]["advisories"] == ["TEST-1"]
+        assert lock.read_text(encoding="utf-8") == legacy
+        assert not Path(run.call_args.args[0][-1]).exists()
+
+
+def _check_swift_current_formats(lock, release, package, run) -> None:
+    from ios.swift_dependencies import scan
+
+    pin = {"identity": "fixture", "kind": "remoteSourceControl",
+           "location": release["repositoryURL"], "state": release["state"]}
+    for version in _OSV_NATIVE_LOCKFILE_FORMATS:
+        original = json.dumps({"version": version, "pins": [pin]})
+        lock.write_text(original, encoding="utf-8")
+        for code in (0, 1, _OSV_DATABASE_UNAVAILABLE):
+            advisory = [{"id": "TEST-1"}] if code == 1 else []
+            data = json.dumps({"results": [{"packages": [{**package, "vulnerabilities": advisory}]}]})
+            missing_db = code == _OSV_DATABASE_UNAVAILABLE
+            stderr = b"could not load db for SwiftURL ecosystem: /private/cache" if missing_db else b""
+            run.return_value = CompletedProcess([], code, stdout=data, stderr=stderr)
+            result = scan(lock)
+            command = run.call_args.args[0]
+            assert "--offline" in command and Path(command[-1]) == lock.resolve()
+            assert lock.read_text(encoding="utf-8") == original
+            assert result["ran"] == (not missing_db)
+            if result["ran"]:
+                assert result["complete"] and result["packages"] == 1
+                assert bool(result["matches"]) == bool(advisory)
+            else:
+                assert "Database SwiftURL offline" in result["reason"] and "/private/cache" not in result["reason"]
 
 
 def _check_swift_incomplete(lock, release, run) -> None:
     from ios.swift_dependencies import main
 
-    branch = {"state": {"branch": "main", "revision": "abcdef"}}
-    revision = {"state": {"revision": "abcdef"}}
+    branch = {"package": "Branch", "repositoryURL": "https://github.com/example/branch",
+              "state": {"branch": "main", "revision": "abcdef"}}
+    revision = {**branch, "state": {"revision": "abcdef"}}
     results = {"results": [{"packages": [
         {"package": {"name": "release", "version": "1.0.0", "ecosystem": "SwiftURL"},
          "vulnerabilities": [{"id": "TEST-1"}]},

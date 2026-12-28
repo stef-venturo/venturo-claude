@@ -4,12 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
-def _pin_counts(lock: Path) -> tuple[int, int]:
-    data = json.loads(lock.read_text(encoding="utf-8"))
-    pins = data["object"]["pins"] if data.get("version") == 1 else data["pins"]
+def _pin_counts(pins: list) -> tuple[int, int]:
     if not isinstance(pins, list) or not pins:
         raise ValueError("Package.resolved tidak memuat pin.")
     unversioned = 0
@@ -21,33 +21,65 @@ def _pin_counts(lock: Path) -> tuple[int, int]:
     return len(pins), unversioned
 
 
+def _normalize_v1(pins: list) -> dict:
+    return {"version": 2, "pins": [
+        {"identity": pin["package"].lower(), "kind": "remoteSourceControl",
+         "location": pin["repositoryURL"], "state": pin["state"]}
+        for pin in pins
+    ]}
+
+
 def scan(lock: Path) -> dict:
     if lock.name != "Package.resolved" or not lock.is_file():
         return {"ran": False, "reason": "Pilih berkas Package.resolved yang tersedia."}
     try:
-        total, unversioned = _pin_counts(lock)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {"ran": False, "reason": "Isi Package.resolved tidak dapat diperiksa."}
+        data = json.loads(lock.read_text(encoding="utf-8"))
+        legacy = data.get("version") == 1
+        pins = data["object"]["pins"] if legacy else data["pins"]
+        total, unversioned = _pin_counts(pins)
+        normalized = _normalize_v1(pins) if legacy and unversioned < total else None
+    except OSError:
+        return {"ran": False, "reason": "Package.resolved tidak dapat dibaca. Periksa izin berkas."}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {"ran": False, "reason": "Package.resolved harus berupa JSON SwiftPM yang valid dan memuat pin."}
     if unversioned == total:
         return {"ran": False, "complete": False, "unchecked_pins": unversioned,
                 "reason": "Pin branch atau revisi tanpa versi rilis tidak tercakup OSV SwiftURL."}
-    command = ["osv-scanner", "scan", "source", "--offline", "--all-packages",
-               "--format", "json", "--lockfile", str(lock.resolve())]
-    try:
-        run = subprocess.run(command, capture_output=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
-        return {"ran": False, "reason": "OSV-Scanner v2 tidak dapat dijalankan atau melewati batas waktu."}
-    if run.returncode not in (0, 1):
-        return {"ran": False, "reason": "Periksa isi Package.resolved dan database offline SwiftURL.",
-                "exit_code": run.returncode}
-    result = _results(run)
-    if result["ran"]:
-        checked = min(total - unversioned, result["packages"])
-        unchecked = total - checked
-        result.update(packages=checked, complete=unchecked == 0, unchecked_pins=unchecked)
-        if unchecked:
-            result["reason"] = "Sebagian pin tidak dapat diperiksa sebagai versi rilis SwiftURL."
+    result = _scan_with_osv(lock, normalized)
+    if not result["ran"]:
+        return result
+    checked = min(total - unversioned, result["packages"])
+    unchecked = total - checked
+    result.update(packages=checked, complete=unchecked == 0, unchecked_pins=unchecked)
+    if unchecked and unchecked == unversioned:
+        result["reason"] = "Pin branch atau revisi tanpa versi rilis tidak tercakup OSV SwiftURL."
+    elif unchecked:
+        result["reason"] = "OSV-Scanner tidak mengembalikan hasil untuk semua pin versi rilis."
     return result
+
+
+def _scan_with_osv(lock: Path, normalized: dict | None) -> dict:
+    try:
+        with ExitStack() as stack:
+            scan_lock = lock.resolve()
+            if normalized is not None:
+                # OSV-Scanner expects the v2 schema. Leave the project's lockfile intact.
+                scan_lock = Path(stack.enter_context(TemporaryDirectory())) / lock.name
+                scan_lock.write_text(json.dumps(normalized), encoding="utf-8")
+            command = ["osv-scanner", "scan", "source", "--offline", "--all-packages",
+                       "--format", "json", "--lockfile", str(scan_lock)]
+            run = subprocess.run(command, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"ran": False, "reason": "OSV-Scanner melewati batas waktu pemeriksaan 120 detik."}
+    except OSError:
+        return {"ran": False, "reason": "Pemeriksaan tidak dapat dimulai. Periksa OSV-Scanner v2 di PATH dan izin berkas."}
+    if run.returncode not in (0, 1):
+        reason = "OSV-Scanner gagal memeriksa pin SwiftPM."
+        # Use a fixed diagnostic so stderr paths and dependency details stay out of JSON.
+        if b"could not load db for swifturl ecosystem" in (run.stderr or b"").lower():
+            reason = "Database SwiftURL offline tidak tersedia atau rusak. Siapkan ulang cache OSV-Scanner."
+        return {"ran": False, "reason": reason, "exit_code": run.returncode}
+    return _results(run)
 
 
 def _results(run: subprocess.CompletedProcess) -> dict:
