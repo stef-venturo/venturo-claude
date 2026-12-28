@@ -1,4 +1,4 @@
-"""Selfcheck akurasi secret & URL (FEI-158): ID dari isi key PEM, batas 5/10 hanya tampilan, ID lama
+"""Selfcheck akurasi secret & URL (FEI-158, FEI-161): ID dari isi key PEM, batas 5/10 hanya tampilan, ID lama
 dipetakan di riwayat tanpa membawa tanda dicek aman, awalan key dikenal selalu disamarkan, host URL.
 Nilai palsu dirakit acak saat runtime dan tak pernah dicetak: file ini sendiri tak boleh terbaca
 sebagai kredensial, dan pesan assert tidak memuat nilai."""
@@ -14,6 +14,7 @@ from pathlib import Path
 import facts
 import gitleaks_run
 import history
+import merge
 import rules_dart
 import rules_dex
 from findings import Findings
@@ -254,6 +255,75 @@ def _check_legacy_guards() -> None:
         assert "ditandai dicek aman" in history.mark("F-bbbbbb", "aman", "com.n"), "no_mark ikut scan terakhir"
 
 
+def _merged(*texts: str) -> list[dict]:
+    """Laporan gabungan dari temuan secret tertanam (satu APK, tanpa temuan repo)."""
+    return merge.merge({"findings": [_embedded(t) for t in texts]}, {})["merged"]
+
+
+def _check_merged_ids() -> None:
+    """FEI-161: M-ID secret tertanam APK, key admin Supabase, dan key Google ikut nilainya; temuan biasa tidak berubah."""
+    a, b = _aws(), _aws()
+    one, two = _merged(a)[0], _merged(b)[0]
+    assert one["id"] != two["id"], "secret APK diganti -> M-ID baru (dulu sama: tanda lama terbawa)"
+    assert _merged(a)[0]["id"] == one["id"], "nilai sama -> M-ID sama"
+    assert one["legacy_id"] == two["legacy_id"] == history.stable_id("M", one["category"], one["location"], one["title"]), \
+        "ID lama = rumus lama, bukan F-ID"
+    for prefix, tail, rule in (("sb_secret_", SB_TAIL, _supabase), ("AIza", AIZA_TAIL, _google)):
+        ids = {merge.merge({"findings": rule(prefix + _rand(_ALNUM, tail))}, {})["merged"][0]["id"] for _ in range(2)}
+        assert len(ids) == 2, f"{prefix}: M-ID ikut nilai"
+    plain = {"id": "F-abcdef", "severity": "low", "category": "MSTG-CODE-1", "title": "Biasa", "location": "m"}
+    m = merge.merge({"findings": [plain]}, {})["merged"][0]
+    assert m["id"] == history.stable_id("M", "MSTG-CODE-1", "m", "Biasa") and "legacy_id" not in m, "temuan biasa: tetap"
+    gl = {**plain, "source": "gitleaks", "cwe": "CWE-798", "id_by_value": True}
+    assert "legacy_id" not in merge.merge({"findings": [gl]}, {})["merged"][0], "secret gitleaks: M-ID sudah ikut nilai"
+    import cli
+    assert not re.search("id_by_value|legacy_id", cli.to_json(_merged(a))), "penanda dalam program tak ke JSON"
+
+
+def _supabase(key: str) -> list[dict]:
+    F, rf = Findings(), facts._facts_from_text(key)
+    rules_dart._backend_key_findings(rf["backend_keys"], rules_dart.SRC_DART, F, legacy=rf["legacy_contents"])
+    return F.items
+
+
+def _google(key: str) -> list[dict]:
+    F = Findings()
+    rules_dart.dart_google_key_finding({}, facts._facts_from_text(key), F)
+    return F.items
+
+
+def _scan_merged(items: list[dict]) -> dict:
+    import cli
+    return cli.remember("gabungan", {"summary": {"score": SCORE}}, items, ("com.g", "com.g"), "/r")
+
+
+def _state(root: str, finding_id: str) -> str:
+    """Status satu temuan di checklist gabungan (belum / dicek / beres)."""
+    folder = next(p for p in Path(root).iterdir() if p.is_dir())
+    last = json.loads((folder / "gabungan" / "last.json").read_text())
+    rows = history.checklist(last, history._checked(folder / history.CHECKED_FILE) or {}, None)
+    return next(x["state"] for x in rows if x["id"] == finding_id)
+
+
+def _check_merged_upgrade() -> None:
+    """Riwayat gabungan versi lama: tak ada beres/baru palsu, tanda lama tak ikut; ganti secret -> baru + beres."""
+    cur, rotated = _merged(_aws()), _merged(_aws())
+    now, after = cur[0]["id"], rotated[0]["id"]
+    before = {k: v for k, v in cur[0].items() if k != "legacy_id"} | {"id": cur[0]["legacy_id"]}
+    with history.temp_history_dir() as root:
+        _scan_merged([before])
+        history.mark(before["id"], "key uji, sudah dicek", "com.g")
+        assert _state(root, before["id"]) == "dicek"
+        up = _scan_merged(cur)
+        assert (up["new"], up["fixed"], up["still"]) == ([], [], [now]), up
+        assert _state(root, now) == "belum", "tanda lama tak terbawa"
+        history.mark(now, "dicek ulang", "com.g")
+        assert not _scan_merged(cur)["new"] and _state(root, now) == "dicek", "scan ulang: tanda tetap"
+        diff = _scan_merged(rotated)
+        assert ([f["id"] for f in diff["new"]], [f["id"] for f in diff["fixed"]]) == ([after], [now]), diff
+        assert _state(root, after) == "belum", "secret pengganti wajib dicek lagi"
+
+
 def _check_known_prefix_masked() -> None:
     aws, ghp = _aws(), "ghp_" + _rand(_ALNUM, GHP_TAIL - 1) + secrets.choice(string.digits)
     aws_letters = "AKIA" + _rand(string.ascii_uppercase, AWS_TAIL)   # ~3.6% key AWS asli tanpa angka
@@ -317,6 +387,8 @@ def run() -> None:
         _check_pem_finding_ids()
         _check_embedded_limits()
         _check_key_limits()
+        _check_merged_ids()
+        _check_merged_upgrade()
         _check_known_prefix_masked()
         _check_url_host()
         _check_report_edges()

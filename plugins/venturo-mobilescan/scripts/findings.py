@@ -62,6 +62,8 @@ class Findings:
         ke ID baru (history.record), bukan beres + baru."""
         self.add(*args, **kw)
         f = self.items[-1]
+        if kw.get("content"):   # laporan gabungan memuat ID ini di M-ID (merge._assign_merged_ids)
+            f["id_by_value"] = True
         if legacy_content and legacy_content != kw.get("content"):
             f["legacy_id"] = stable_id("F", f["category"], f["location"], f["title"], legacy_content)
 

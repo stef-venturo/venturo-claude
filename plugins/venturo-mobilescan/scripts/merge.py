@@ -166,7 +166,17 @@ def _link_placeholders(merged: list[dict], uncertain: list[dict], manifest: str 
 
 
 def _is_secret(x: dict) -> bool:
+    """Rumus M-ID sebelum 0.8.2: hanya secret gitleaks (repo / isi APK) yang memuat ID asal."""
     return x.get("kind") == "secret" or (x.get("source") == "gitleaks" and x.get("cwe") == "CWE-798")
+
+
+def _follows_value(x: dict) -> bool:
+    """ID asal ikut nilai: secret gitleaks + key/secret yang tertanam di biner APK (Findings.add_with_legacy)."""
+    return _is_secret(x) or bool(x.get("id_by_value"))
+
+
+def _merged_key(follows_value):
+    return lambda x: (x["category"], x["location"], x["title"], x["id"] if follows_value(x) else None)
 
 
 def _collect(apk_rep: dict, src_rep: dict, cfg: dict) -> list:
@@ -190,9 +200,13 @@ def _assign_merged_ids(merged: list) -> None:
     # `id` = M-ID (yang dicatat riwayat dan dipakai --cek); ID asal APK/source disimpan di `origin_id`.
     # Secret: ID asal (sudah memuat hash nilai) ikut kunci, supaya tanda dicek aman di M-ID juga menempel
     # ke nilai secret, bukan ke file/judul (rotasi atau hapus satu secret tak memindahkan tanda).
-    assign_ids(merged, "M", lambda x: (x["category"], x["location"], x["title"], x["id"] if _is_secret(x) else None),
-               field="mid")
+    assign_ids(merged, "M", _merged_key(_follows_value), field="mid")
+    # M-ID menurut rumus lama: riwayat gabungan dipetakan ke ID baru (history.record), bukan beres + baru.
+    # Menimpa legacy_id milik ID asal (F-...), yang tak pernah tercatat di riwayat gabungan.
+    assign_ids(merged, "M", _merged_key(_is_secret), field="legacy_id")
     for x in merged:
+        if x["legacy_id"] == x["mid"]:
+            del x["legacy_id"]
         x["origin_id"], x["id"] = x.get("id"), x["mid"]
 
 
