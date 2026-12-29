@@ -248,6 +248,10 @@ Isi `source-<repo>.json`:
   luar folder app (mis. `server/`, `web/`). Tidak masuk `history`/`working_tree`/`credential_files`
   di atas, tidak ikut APK, dan tidak dihitung di temuan app. Sebut terpisah sebagai "di luar app":
   tetap perlu dirotasi karena terbaca siapa pun yang punya akses repo.
+- `gitleaks.history_unread` ada (`ran=false`) = riwayat git tidak terbaca utuh: isi `history` bisa kurang atau salah
+  lokasi, `working_tree` tetap hasil scan penuh.
+  Sampaikan alasannya (`reason`: git terlalu lama, atau git gagal / memberi peringatan saat membaca riwayat), jangan menyimpulkan riwayatnya bersih,
+  lalu sarankan scan ulang setelah dibetulkan.
 - `gitleaks.not_scanned` (juga `scan_meta.gitleaks.not_scanned` di APK/IPA) = jenis file yang tidak bisa
   dibaca gitleaks. "0 secret" hanya berlaku untuk sisanya: sebut batas ini saat melaporkan hasil secret.
 - `gitleaks.submodules_skipped` / `gitleaks.history_shallow` ada = isi submodule tersebut / riwayat git

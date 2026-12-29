@@ -63,7 +63,12 @@ def _secret_evidence(s: dict, g: dict) -> str:
                   "bisa pernah ikut app: tetap dihitung temuan app")
     elif s.get("app_path"):
         where += f"; file ini kemudian dipindah ke {s['app_path']}"
-    if s.get("scope_uncertain"):
+    if s.get("former_path"):
+        where += f"; pernah ada di {s['former_path']}, yang ikut APK saat app masih di folder lamanya"
+    if s.get("renames_unread"):
+        where += ("; perpindahan file tak terbaca dari riwayat git, jadi tidak bisa dipastikan di luar folder app: "
+                  "tetap dihitung")
+    elif s.get("scope_uncertain"):
         where += ("; path ini sudah tidak ada di repo, jadi tidak bisa dipastikan di luar folder app "
                   "(app mungkin pernah di folder lain): tetap dihitung")
     return where + ("; IKUT ke APK" if s["ships_in_apk"] else "; tidak ikut APK")

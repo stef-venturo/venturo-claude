@@ -307,7 +307,7 @@ def status_row(e: dict, items: list[dict], now: datetime) -> str:
             f"{f' ({counts})' if counts else ''} | {n['beres']} beres, {n['dicek']} dicek aman | {age}")
 
 
-UNCHECKED_NOTE = " (belum dicek ulang: gitleaks tidak jalan)"
+UNCHECKED_NOTE = " (belum dicek ulang: scan secret tidak jalan atau tidak lengkap)"
 MARK = {"belum": "[ ] belum      ", "dicek": "[v] dicek aman ", "beres": "[x] beres      "}
 
 
@@ -416,7 +416,7 @@ def html_block(diff: dict | None) -> str:
     if diff["fixed"]:
         parts.append(f"<br>Beres:<ul>{items(diff['fixed'])}</ul>")
     if diff.get("unchecked"):
-        parts.append(f"<br>{len(diff['unchecked'])} secret belum dicek ulang: gitleaks tidak jalan di scan ini, "
+        parts.append(f"<br>{len(diff['unchecked'])} secret belum dicek ulang: scan secret tidak jalan atau tidak lengkap di scan ini, "
                      "jadi secret dari scan sebelumnya tetap dihitung masih ada.")
     return "".join(parts) + "</div>"
 

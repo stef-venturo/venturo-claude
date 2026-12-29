@@ -196,8 +196,8 @@ ID baru: temuannya tidak tercatat beres, tapi tandanya perlu diulang sekali. Di 
 hal yang sama berlaku setelah update dari versi di bawah 0.8.2 untuk semua key dan secret yang tertanam di
 kode APK: mulai versi itu ID gabungannya juga mengikuti nilai. Tanda pada secret
 perlu diulang kalau file garam itu terhapus, atau kalau gitleaks di-update dan aturan yang mendeteksi
-secret itu berganti nama. Kalau gitleaks tidak jalan (tidak terpasang / terlalu lama), secret dari scan
-sebelumnya ditandai "belum dicek ulang", bukan beres.
+secret itu berganti nama. Kalau gitleaks tidak jalan (tidak terpasang / terlalu lama)
+atau riwayat git tidak terbaca utuh, secret dari scan sebelumnya ditandai "belum dicek ulang", bukan beres.
 
 APK Android native (tanpa `libflutter.so`) dinilai dengan aturan yang sama ditambah pembacaan kode
 Kotlin/Java dari `classes.dex` tanpa decompile: string yang dipakai kode dan method yang dipanggil, hanya dari
@@ -267,7 +267,17 @@ exit `0` meskipun cakupan terbatas. Periksa `scan_meta.code_limited` dan alasan 
 Monorepo (app Flutter di subfolder, mis. `mobile/` di samping `server/` dan `web/`): tunjuk folder app-nya.
 Secret dan file kredensial di luar folder itu tetap dilaporkan, tapi di bagian terpisah "Di luar app"
 (JSON: `outside_app`), tidak ikut dihitung sebagai temuan app. Secret lama di riwayat git yang file-nya pernah di-rename
-ke folder app tetap dihitung temuan app, walau file itu sekarang ada di luar folder app.
+ke folder app tetap dihitung temuan app, walau file itu sekarang ada di luar folder app. Hanya rename sesudah commit
+secret yang diikuti: file baru milik server di path bekas app tetap di luar app. File yang pernah ada di `lib/` tetap
+dihitung ikut APK walau kemudian dipindah, termasuk saat app-nya masih di folder lain (mis. di root, lalu pindah ke
+`mobile/`).
+
+Riwayat git dibaca dengan cara yang sama apa pun setelan git di laptop (warna, tanda tangan commit, commit pertama
+disembunyikan, awalan path, file pindahan dan salinan, batas file besar, format tanggal dan log, encoding log), tanpa
+mengubah setelan itu. Bila setelan seperti ini aktif, butuh git 2.31 atau lebih baru. Kalau setelannya tak bisa ditimpa
+atau git gagal / memberi peringatan saat membaca riwayat (setelan usang atau salah, objek git hilang), laporan menulis
+riwayat git tidak terbaca utuh beserta alasannya (JSON: `gitleaks.history_unread`); secret yang masih terbaca tetap
+dilaporkan.
 
 ## Isi plugin
 
@@ -285,7 +295,7 @@ ke folder app tetap dihitung temuan app, walau file itu sekarang ada di luar fol
   (rakit laporan), `render.py` (HTML, dipakai APK & iOS), `render_source.py` (HTML scan source / gabungan, hanya bila diminta), `merge.py`
   (gabung APK + source jadi satu laporan, deterministik), `history.py` (ID temuan tetap,
   riwayat scan lokal, perbandingan, status; hanya stdlib), `source_scan.py` (scan repo),
-  `gradle_project.py` (repo Android Gradle: modul app dan file yang ikut APK), `version_match.py` (versi APK
+  `gradle_project.py` (repo Android Gradle: modul app dan file yang ikut APK), `git_settings.py` (setelan git yang dipaksakan saat membaca riwayat), `version_match.py` (versi APK
   vs repo), `cross_platform.py` (deteksi app React Native/Cordova/Xamarin/Unity),
   `ios_bridge.py` (jembatan: petakan temuan iOS ke skema `Findings` + skor di sini),
   `ios/` (alur pemeriksaan IPA dan modul analisis di bawah).
