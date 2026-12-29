@@ -193,7 +193,7 @@ MINUTE_STAMP = len("YYYY-MM-DDTHH:MM")
 def history_line(diff: dict | None) -> str | None:
     if not diff or not diff.get("previous"):
         return None
-    unchecked = (f" ({len(diff['unchecked'])} di antaranya belum dicek ulang, gitleaks tak jalan)"
+    unchecked = (f" ({len(diff['unchecked'])} di antaranya belum dicek ulang, scan secret tidak jalan atau tidak lengkap)"
                  if diff.get("unchecked") else "")
     return (f"dibanding scan {diff['previous'][:MINUTE_STAMP].replace('T', ' ')}: {len(diff['new'])} baru, "
             f"{len(diff['fixed'])} beres, {len(diff['still'])} masih ada{unchecked}")
@@ -349,7 +349,8 @@ LIBRARY_REPO_REASON = ("repo library Android (tanpa modul com.android.applicatio
 
 def _git_toplevel(repo: Path) -> Path | None:
     """Root git repo (batas atas mencari settings.gradle); None = bukan repo git."""
-    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True,
+                       encoding="utf-8", errors="surrogateescape")   # nama folder bukan UTF-8 tetap bisa dibuka
     return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
 
 
@@ -467,11 +468,21 @@ def _write_combined_files(comb: dict, apk: Path, out_dir: Path, fmt: str) -> Non
             print(f"html : {dest}  ({REPORT_AUDIENCE[kind]})")
 
 
+def secret_skipped_line(gl: dict) -> str | None:
+    """Ringkasan scan source: secret tak dicek (penuh); None = gitleaks jalan dan riwayat git terbaca."""
+    if gl.get("ran"):
+        return None
+    what = "riwayat git TIDAK terbaca utuh" if gl.get("history_unread") else "gitleaks dilewati"
+    return f"  {what}: {gl.get('reason')}"
+
+
 def print_combined_summary(comb: dict) -> None:
     s = comb["summary"]
     status(f"  skor APK {s['score']}  |  " + "  ".join(f"{k} {v}" for k, v in s["counts"].items())
            + f"  |  keduanya {s['by_origin']['keduanya']}, APK saja {s['by_origin']['apk']}, "
            f"source saja {s['by_origin']['source']}")
+    if skipped := secret_skipped_line(comb["source"].get("gitleaks") or {}):
+        status(f"{skipped} (source)")
     if outside_app_line(comb["source"]):
         status(outside_app_line(comb["source"]))
     if history_line(comb.get("previous_scan")):
@@ -490,6 +501,8 @@ def outside_app_line(src: dict) -> str | None:
     secrets = f"{len(merge.secret_items(out))} secret" if "history" in out else "secret tidak dicek"
     if render_source.outside_history_cut(src):
         secrets += " (riwayat git terpotong: clone dangkal, commit lama tidak dicek)"
+    if (src.get("gitleaks") or {}).get("history_unread"):
+        secrets += " (riwayat git tidak terbaca utuh)"
     return (f"  di luar folder app {public(out['app_dir'])} (tidak dihitung, tidak ikut APK): "
             f"{secrets}, {len(out.get('credential_files') or [])} file kredensial")
 
@@ -560,11 +573,11 @@ def _source_record_path(stem: Path, fmt: str) -> Path:
 
 def print_source_summary(rep: dict) -> None:
     gl = rep["gitleaks"]
-    if gl["ran"]:
+    if skipped := secret_skipped_line(gl):
+        status(skipped)
+    if "history" in rep:   # gitleaks jalan, termasuk saat riwayat git tak terbaca utuh
         status(f"  riwayat git: {len(rep['history'])} temuan, file sekarang (tanpa yang di-ignore git): "
                f"{len(rep['working_tree'])} temuan")
-    else:
-        status(f"  gitleaks dilewati: {gl['reason']}")
     status("  file kredensial ter-commit: " + ("tidak dicek (bukan repo git)" if rep.get("git") is False
                                                  else str(len(rep["credential_files"]))))
     if outside_app_line(rep):

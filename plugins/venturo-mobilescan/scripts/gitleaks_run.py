@@ -22,6 +22,8 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
+from git_settings import git_env
+
 MIN_VERSION = (8, 21, 3)   # versi pertama dengan --report-template; diuji juga di 8.30.0
 HASH_HEX = 12              # cukup membedakan secret di satu app; garam per laptop menyulitkan tebak kamus
 SAFE_KEYS = ("RuleID", "Description", "File", "SymlinkFile", "StartLine", "EndColumn", "Commit", "Date",
@@ -84,6 +86,11 @@ def too_old(gitleaks: str) -> str | None:
                 f"{need} atau lebih baru; secret TIDAK dicek")
     return (f"gitleaks {'.'.join(map(str, v))} terlalu lama, butuh {need} atau lebih baru "
             "(perbarui gitleaks, mis. `brew upgrade gitleaks`); secret TIDAK dicek")
+
+
+def _require_version(gitleaks: str) -> None:
+    if reason := too_old(gitleaks):
+        raise Unavailable(reason)
 
 
 def _read_salt(path: Path) -> str | None:
@@ -165,7 +172,7 @@ def _invoke(gitleaks: str, args: list[str], cwd, timeout: int, salt: str) -> tup
         template.write_text(TEMPLATE.replace("SALT", salt).replace("HEX", str(HASH_HEX)), encoding="utf-8")
         (Path(td) / "c.toml").write_text(CONFIG, encoding="utf-8")
         proc = subprocess.run(build_cmd(gitleaks, args, report, template), cwd=cwd, capture_output=True,
-                              timeout=timeout)
+                              timeout=timeout, env=git_env())
         return proc, report.read_text(encoding="utf-8") if report.exists() else ""
 
 
@@ -190,13 +197,26 @@ def _order(f: dict) -> tuple:
 def run(gitleaks: str, args: list[str], cwd: str | Path | None = None, timeout: int = 300) -> list[dict]:
     """Temuan dengan field aman saja (+ SecretHash). stdout/stderr gitleaks dibuang, tak pernah diteruskan.
     Versi lama/garam gagal -> Unavailable; gitleaks gagal -> CalledProcessError tanpa output."""
-    reason = too_old(gitleaks)
-    if reason:
-        raise Unavailable(reason)
+    _require_version(gitleaks)
     proc, text = _invoke(gitleaks, args, cwd, timeout, _salt())
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, "gitleaks") from None
     return _clean(json.loads(text or "[]"))
+
+
+def run_history(gitleaks: str, cwd: str | Path, timeout: int = 300) -> tuple[list[dict], bool]:
+    """(temuan riwayat git, terbaca utuh). Saat git gagal atau memberi peringatan apa pun, gitleaks berhenti membaca:
+    8.21 keluar dengan galat, 8.30 keluar 0 dengan keluhan di stderr. Temuan yang sempat terbaca tetap dikembalikan.
+    Isi stderr tak diteruskan (bisa memuat potongan riwayat); yang dipakai hanya ada atau tidaknya."""
+    _require_version(gitleaks)
+    proc, text = _invoke(gitleaks, ["git", "."], cwd, timeout, _salt())
+    complete = proc.returncode == 0 and not proc.stderr.strip()
+    try:
+        return _clean(json.loads(text or "[]")), complete
+    except ValueError:
+        if complete:
+            raise
+        return [], False   # laporan terpotong karena gitleaks berhenti
 
 
 # key palsu ditulis terpecah: file ini sendiri tak boleh terbaca sebagai kredensial oleh pemindai mana pun

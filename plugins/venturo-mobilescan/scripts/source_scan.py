@@ -20,8 +20,10 @@ from pathlib import Path
 
 import gitleaks_run
 from findings import looks_random
-from git_renames import COMMIT_SHOWN, ancestry, follow_renames, parse_renames, rename_map, renamed_into
+from git_renames import (ALL_REFS, COMMIT_SHOWN, Ancestors, Rename, ancestry, follow_renames, former_apps, parse_renames, rename_map, renamed_into,
+                         shown, visited)
 from git_renames import git as _git
+from git_settings import settings_problem
 
 SAFE_FIELDS = ("RuleID", "File", "StartLine", "Commit", "Date", "SecretHash")
 CRED_FILE_RX = re.compile(
@@ -131,9 +133,7 @@ def _safe(finding: dict) -> dict:
     return out
 
 
-def _gitleaks(gitleaks: Path, mode: str, target: Path) -> list[dict]:
-    args = [mode, "."] + (["--follow-symlinks"] if mode == "dir" else [])
-    raw = gitleaks_run.run(str(gitleaks), args, cwd=target, timeout=GITLEAKS_TIMEOUT)
+def _safe_findings(raw: list[dict]) -> list[dict]:
     # isi file TIDAK dibuka di sini (juga bukan untuk nama variabel): token di posisi nama tak bisa
     # dibedakan dari nama biasa, jadi satu-satunya cara aman adalah tidak membacanya.
     return [_safe({**f, "File": f.get("SymlinkFile") or f["File"]}) for f in raw]
@@ -204,17 +204,24 @@ def history_blind(root: Path) -> list[str]:
             lines = f.read_text(errors="replace").splitlines()
         except OSError:
             continue
-        where = f.relative_to(root).as_posix() if f.is_relative_to(root) else str(f)
+        where = shown(f.relative_to(root).as_posix() if f.is_relative_to(root) else str(f))
         for ln in lines:
             if entry := _blind_entry(where, ln):
                 out.append(entry)
     return out
 
 
+def _tracked(root: Path) -> list[str]:
+    """Path semua file ter-track, seperti di temuan gitleaks. -z: tanpa itu git membungkus nama beraksen dengan
+    tanda kutip, jadi file kredensialnya tak terdaftar dan path-nya tak cocok dengan temuan."""
+    return [shown(p) for p in _git(root, "ls-files", "-z").split("\0") if p]
+
+
 def scan_gaps(root: Path) -> dict:
     """Bagian repo yang TIDAK terpindai walau gitleaks jalan; wajib disebut di laporan, bukan diam:
     submodule (isinya repo lain, tak ikut dipindai) dan clone dangkal (riwayat git terpotong)."""
-    subs = [ln.split("\t", 1)[1] for ln in _git(root, "ls-files", "-s").splitlines() if ln.startswith("160000 ")]
+    subs = [shown(ln.split("\t", 1)[1]) for ln in _git(root, "ls-files", "-s", "-z").split("\0")
+            if ln.startswith("160000 ")]
     shallow = _git(root, "rev-parse", "--is-shallow-repository").strip() == "true"
     return {**({"submodules_skipped": subs} if subs else {}), **({"history_shallow": True} if shallow else {})}
 
@@ -260,6 +267,17 @@ class FlutterLayout:
         return [*self.assets, "lib/", *NATIVE_SHIPPED]
 
 
+def _read_history(gitleaks: Path, root: Path) -> tuple[list[dict], dict]:
+    """(temuan riwayat git, status). Riwayat tak terbaca utuh = ran False (secret lama tetap "belum dicek ulang", bukan
+    beres) + `history_unread`; yang masih ditemukan gitleaks tetap dilaporkan."""
+    problem = settings_problem(root)
+    raw, complete = gitleaks_run.run_history(str(gitleaks), root, GITLEAKS_TIMEOUT)
+    if not problem and not complete:
+        problem = ("git gagal atau memberi peringatan saat membaca riwayat; "
+                   "jalankan `git log -p --all > /dev/null` di repo ini untuk melihat sebabnya")
+    return _safe_findings(raw), {"ran": False, "reason": problem, "history_unread": True} if problem else {}
+
+
 def _scan_tree(gitleaks: Path, root: Path, layout, prefix: str) -> list[dict]:
     """Pindai file sekarang yang TIDAK di-ignore git (tracked + untracked baru), ditambah file yang
     di-ignore tapi ikut ke APK (ditandai `gitignored`).
@@ -279,8 +297,10 @@ def _scan_tree(gitleaks: Path, root: Path, layout, prefix: str) -> list[dict]:
             if src.is_file() and src.resolve().is_relative_to(real_root):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.symlink_to(src)
-        found = _gitleaks(gitleaks, "dir", Path(farm))
-    return [{**f, "gitignored": True} if f["File"] in ignored else f for f in found]
+        found = _safe_findings(gitleaks_run.run(str(gitleaks), ["dir", ".", "--follow-symlinks"], cwd=farm,
+                                                timeout=GITLEAKS_TIMEOUT))
+    ignored_shown = {shown(p) for p in ignored}
+    return [{**f, "gitignored": True} if f["File"] in ignored_shown else f for f in found]
 
 
 NO_GIT_REASON = ("folder ini bukan repo git (atau git tak terpasang): secret di file, riwayat git, "
@@ -309,7 +329,8 @@ def _paths(x: dict, path_of: str) -> tuple[str, ...]:
 def _outside(x: dict, path_of: str, prefix: str) -> bool:
     """Pasti di luar folder app: path saat commit DAN nama sekarang di luar app, dan asal-usulnya pasti
     (`scope_uncertain` = file sudah tak ada, folder lamanya pun hilang: tetap dihitung temuan app)."""
-    return not any(p.startswith(prefix) for p in _paths(x, path_of)) and not x.get("scope_uncertain")
+    return not any(p.startswith(prefix) for p in _paths(x, path_of)) and not (
+        x.get("scope_uncertain") or x.get("former_path"))
 
 
 def _split_outside_app(report: dict, prefix: str) -> dict:
@@ -325,27 +346,68 @@ def _split_outside_app(report: dict, prefix: str) -> dict:
     return out
 
 
-def _place_history(history: list[dict], root: Path, prefix: str, tracked: list[str]) -> list[dict]:
+@dataclass(frozen=True)
+class _Moves:
+    """Riwayat pindah file + aturan ikut APK, untuk menilai tempat-tempat yang pernah disinggahi satu secret."""
+    renames: dict[str, list[Rename]]
+    ancestors: Ancestors
+    former: list[Rename]   # folder app sebelum dipindah + commit kepindahannya
+    prefix: str
+    layout: object
+
+    def ships(self, path: str) -> bool:
+        return _shipped(path, self.layout, self.prefix)
+
+    def hidden_places(self, f: dict, path: str) -> dict:
+        """Tempat yang menentukan nasib secret tapi tak terlihat dari path saat commit dan nama sekarang (`path`)."""
+        args = f["File"], self.renames
+        into = renamed_into(*args, self.prefix, f.get("Commit"), self.ancestors)
+        places = self._app_places((f["File"], path), into)
+        if any(self.ships(p) for p in (f["File"], path, *places)):
+            former = None
+        else:
+            former = self._former_path(visited(*args, f.get("Commit"), self.ancestors) if self.former else [])
+        return {**({"app_paths": places} if places else {}), **({"former_path": former} if former else {})}
+
+    def _app_places(self, paths: tuple[str, str], into: list[str]) -> list[str]:
+        """Dari semua tujuan rename di folder app (`into`): `paths` di luar app = semuanya; di dalam app tapi tak ikut
+        APK = yang ikut APK (mis. server/k -> lib/k -> tool/k)."""
+        if not any(p.startswith(self.prefix) for p in paths):
+            return into
+        return [] if any(self.ships(p) for p in paths) else [p for p in into if self.ships(p)]
+
+    def _former_path(self, stops: list[Rename]) -> str | None:
+        """Tempat singgah pertama yang ikut APK menurut folder app LAMA. Path yang baru dipakai sesudah app pindah
+        milik file lain (mis. server memakai lagi lib/ di root): tidak dihitung."""
+        return next((place for place, commit in stops for old, moved in self.former
+                     if moved not in self.ancestors(commit) and _shipped(place, self.layout, old)), None)
+
+
+def _place_history(history: list[dict], root: Path, prefix: str, tracked: list[str], layout) -> list[dict]:
     """`File` di riwayat = path SAAT commit. App yang dipindah ke subfolder setelah secret di-commit:
     path lama diikuti lewat rename (`app_path`). Path yang kini tak ada di repo dan foldernya pun
     tak ada lagi (mis. app dulu di root) ditandai `scope_uncertain`: tetap temuan app, bukan disembunyikan.
-    Path yang di-rename lebih dari sekali dan pernah masuk folder app membawa tujuan itu di `app_paths`."""
+    Path yang di-rename lebih dari sekali dan pernah masuk folder app (atau pernah ikut APK) membawa tujuan itu di
+    `app_paths`. Pernah ikut APK saat app masih di folder lama (sebelum dipindah): `former_path`. Hanya rename sesudah
+    commit secret yang diikuti."""
     if not history:
         return history
-    renames, now = rename_map(root), set(tracked)
-    ancestors = ancestry(root, renames)
+    try:
+        current, everywhere = rename_map(root), rename_map(root, *ALL_REFS)
+    except subprocess.CalledProcessError:   # `git log` gagal: temuan tetap dilaporkan, lokasinya dianggap di app
+        return [{**f, "scope_uncertain": True, "renames_unread": True} if prefix else f for f in history]
+    # nama sekarang = menurut branch yang dibuka; pernah ikut app = di branch mana pun
+    moves = _Moves(everywhere, ancestry(root, everywhere), former_apps(everywhere, prefix), prefix, layout)
+    now = set(tracked)
     tops = {p.split("/", 1)[0] for p in now}
     out = []
     for f in history:
-        path = follow_renames(f["File"], renames)
+        path = follow_renames(f["File"], current, f.get("Commit"), moves.ancestors)
         extra = {"app_path": path} if path != f["File"] else {}
         if _scope_uncertain((f["File"], path), prefix, tops, now):
             extra["scope_uncertain"] = True
-        elif not any(p.startswith(prefix) for p in (f["File"], path)):
-            # tanpa git dulu (murah); leluhur commit dibaca hanya untuk path yang mungkin pernah masuk folder app
-            if renamed_into(f["File"], renames, prefix) and (
-                    into_app := renamed_into(f["File"], renames, prefix, f.get("Commit"), ancestors)):
-                extra["app_paths"] = into_app
+        else:
+            extra |= moves.hidden_places(f, path)
         out.append({**f, **extra})
     return out
 
@@ -387,7 +449,7 @@ def _tag(fs: list[dict], layout, prefix: str) -> list[dict]:
         # path saat commit ATAU nama sekarang ikut build = pernah ikut APK; asal-usul tak pasti dianggap ikut
         # (arah aman: severity tak diremehkan)
         ships = (any(_shipped(p, layout, prefix) for p in _paths(f, "File"))
-                 or bool(f.get("gitignored")) or bool(f.get("scope_uncertain")))
+                 or any(f.get(k) for k in ("gitignored", "scope_uncertain", "former_path")))
         out.append({**f, "ships_in_apk": ships, **rate_secret(f.get("RuleID", ""), ships)})
     return out
 
@@ -409,11 +471,12 @@ def scan(repo: Path, gitleaks: Path | None, use_gitleaks: bool = True, project=N
         return {"repo": str(repo.resolve()), "app_dir": ".", **_layout_info(layout), "git": False,
                 "credential_files": [], "gitleaks": {"ran": False, "reason": NO_GIT_REASON}}
     rel = repo.resolve().relative_to(root.resolve()).as_posix()
-    prefix = "" if rel == "." else rel + "/"
-    tracked = _git(root, "ls-files").splitlines()
+    raw_prefix = "" if rel == "." else rel + "/"   # untuk membuka file; `prefix` untuk dicocokkan dan ditampilkan
+    prefix = shown(raw_prefix)
+    tracked = _tracked(root)
     cred = [p for p in tracked if CRED_FILE_RX.search(p)]
     report = {
-        "repo": str(root),
+        "repo": shown(str(root)),
         "app_dir": prefix or ".",
         **_layout_info(layout),
         "credential_files": [{"path": p, "template": bool(TEMPLATE_RX.search(p)),
@@ -423,12 +486,14 @@ def scan(repo: Path, gitleaks: Path | None, use_gitleaks: bool = True, project=N
     if not report["gitleaks"]["ran"]:
         return _split_outside_app(report, prefix)
     try:
-        history, tree = _gitleaks(gitleaks, "git", root), _scan_tree(gitleaks, root, layout, prefix)
+        tree = _scan_tree(gitleaks, root, layout, raw_prefix)
+        history, unread = _read_history(gitleaks, root)
     except gitleaks_run.Unavailable as e:   # versi lama / garam gagal: tidak dicek, BUKAN 0 secret
         report["gitleaks"] = {"ran": False, "reason": str(e)}
         return _split_outside_app(report, prefix)
+    report["gitleaks"].update(unread)
     _add_gitleaks_notes(report, root, native=project is not None)
-    report["history"] = _tag(_place_history(history, root, prefix, tracked), layout, prefix)
+    report["history"] = _tag(_place_history(history, root, prefix, tracked, layout), layout, prefix)
     report["working_tree"] = _tag(tree, layout, prefix)
     return _split_outside_app(report, prefix)
 

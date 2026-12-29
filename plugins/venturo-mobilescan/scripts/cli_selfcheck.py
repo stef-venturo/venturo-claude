@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import cli
+import git_history_selfcheck
 import ios_cli_selfcheck
 import rename_selfcheck
 import secret_selfcheck
@@ -120,6 +121,7 @@ def _run_checks(ap: argparse.ArgumentParser) -> None:
     source_scan._selfcheck_app_scope(cli.GITLEAKS)
     source_scan._selfcheck_moved_app(cli.GITLEAKS)
     rename_selfcheck.run(cli.GITLEAKS)
+    git_history_selfcheck.run(cli.GITLEAKS)
     cli.gitleaks_run._selfcheck(str(cli.GITLEAKS) if cli.GITLEAKS.is_file() else None)
     import source_config
     source_config._selfcheck()

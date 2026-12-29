@@ -16,12 +16,19 @@ def _section(title: str, cards: list[dict], empty: str) -> str:
     return f'<section><h2>{esc(title)}</h2>\n{body}</section>'
 
 
+def _history_unread_notice(gl: dict) -> list[str]:
+    if not gl.get("history_unread"):
+        return []
+    return [f'<div class="notice strong"><b>Riwayat git TIDAK terbaca utuh.</b>{esc(gl.get("reason"))}. '
+            'Secret lama di riwayat git bisa tidak muncul atau salah lokasi. File sekarang tetap dicek.</div>']
+
+
 def _gitleaks_notices(gl: dict) -> list[str]:
     """Batas scan secret: tidak jalan, riwayat tak terbaca penuh, submodule, clone dangkal, file ignore repo."""
-    if not gl.get("ran"):
+    if not gl.get("ran") and not gl.get("history_unread"):
         return [f'<div class="notice strong"><b>Scan secret TIDAK dijalankan.</b>{esc(gl.get("reason"))}. '
                 'Daftar secret kosong karena scanner tak jalan, BUKAN berarti tak ada secret.</div>']
-    out = []
+    out = _history_unread_notice(gl)
     if gl.get("history_blind"):
         out.append('<div class="notice strong"><b>Riwayat git TIDAK dipindai penuh.</b>Aturan atribut git ini membuat '
                    'isi file tak terbaca di riwayat, jadi secret di file itu (di commit lama) tak terdeteksi:<ul>'
@@ -121,6 +128,8 @@ def outside_app_section(src: dict) -> str:
     cards = "\n".join(_card(c) for c in secrets) if secrets else (
         '<p class="lede">Tidak ada secret.</p>' if "history" in out else
         '<p class="lede">Secret tidak dicek (gitleaks tidak jalan).</p>')
+    if (src.get("gitleaks") or {}).get("history_unread"):
+        cards += '<p class="lede">Riwayat git tidak terbaca utuh, jadi secret di commit lama bagian ini bisa masih ada.</p>'
     if outside_history_cut(src):
         cards += ('<p class="lede">Riwayat git terpotong (clone dangkal): secret di commit lama bagian ini '
                   'tidak dicek.</p>')
@@ -141,7 +150,9 @@ def render_source(rep: dict) -> str:
     secrets, libs = public(secret_items(rep)), public(library_items(rep.get("libraries") or {}))
     outside = outside_app_section(rep)   # juga dari data mentah: ID dihitung sebelum disaring
     rep = public(rep)   # jaring pengaman untuk sisa halaman
-    no_secret = ("Tidak ada secret yang terdeteksi gitleaks." if (rep.get("gitleaks") or {}).get("ran")
+    gl = rep.get("gitleaks") or {}
+    no_secret = ("Tidak ada secret yang terdeteksi gitleaks." if gl.get("ran")
+                 else "Tidak ada secret yang terdeteksi, tapi riwayat git tidak terbaca utuh." if gl.get("history_unread")
                  else "Scan secret tidak dijalankan, jadi daftar ini kosong (BUKAN berarti tidak ada secret).")
     cfg, lib = rep.get("config") or {}, rep.get("libraries") or {}
     configs = sorted(cfg.get("findings") or [], key=lambda f: SEV_ORDER.get(f["severity"], UNKNOWN_SEV_RANK))
